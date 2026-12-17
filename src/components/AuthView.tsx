@@ -1,6 +1,7 @@
 import React, {useState} from 'react';
 import {ArrowLeft, CheckCircle2, Lock, Mail, ShieldAlert} from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 import {getSupabaseClient, isSupabaseConfigured} from '../lib/supabase';
 import {fetchUserProfile} from '../lib/supabaseData';
 import {BrandMark} from './BrandMark';
@@ -49,10 +50,18 @@ export const AuthView: React.FC = () => {
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({email, password}),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'INVALID_CREDENTIALS');
-        setAuthSession(data.user, data.token, false);
-        setView(data.user.role === 'admin' ? 'admin' : data.user.role === 'partner' ? 'partner' : 'dashboard');
+        const parsed = await safeParseJson<{user?: any; token?: string; error?: string}>(res);
+        if (!res.ok || !parsed.data?.user || !parsed.data?.token) {
+          throw new Error(parsed.errorMessage || 'INVALID_CREDENTIALS');
+        }
+        setAuthSession(parsed.data.user, parsed.data.token, false);
+        setView(
+          parsed.data.user.role === 'admin'
+            ? 'admin'
+            : parsed.data.user.role === 'partner'
+              ? 'partner'
+              : 'dashboard'
+        );
       } else if (tab === 'register') {
         if (!consent) throw new Error('CONSENT_REQUIRED');
 
@@ -81,13 +90,20 @@ export const AuthView: React.FC = () => {
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({email, password, fullName, city, role, consentAccepted: consent}),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'REGISTRATION_FAILED');
-        setAuthSession(data.user, data.token, false);
-        if (data.previewVerificationCode) {
+        const parsed = await safeParseJson<{
+          user?: any;
+          token?: string;
+          previewVerificationCode?: string;
+          error?: string;
+        }>(res);
+        if (!res.ok || !parsed.data?.user || !parsed.data?.token) {
+          throw new Error(parsed.errorMessage || 'REGISTRATION_FAILED');
+        }
+        setAuthSession(parsed.data.user, parsed.data.token, false);
+        if (parsed.data.previewVerificationCode) {
           setPendingVerify(true);
           setInfo(
-            `Email delivery is not configured yet. Preview verification code: ${data.previewVerificationCode}`
+            `Email delivery is not configured yet. Preview verification code: ${parsed.data.previewVerificationCode}`
           );
         } else {
           setView(role === 'partner' ? 'partner' : 'dashboard');
@@ -108,11 +124,11 @@ export const AuthView: React.FC = () => {
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({email}),
           });
-          const data = await res.json();
+          const parsed = await safeParseJson<{previewResetCode?: string}>(res);
           setResetStage('confirm');
           setInfo(
-            data.previewResetCode
-              ? `Reset code generated (email delivery not configured): ${data.previewResetCode}`
+            parsed.data?.previewResetCode
+              ? `Reset code generated (email delivery not configured): ${parsed.data.previewResetCode}`
               : 'If an account exists for this email, a reset code has been issued.'
           );
         } else {
@@ -121,8 +137,8 @@ export const AuthView: React.FC = () => {
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({code: resetCode, newPassword}),
           });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'INVALID_CODE');
+          const parsed = await safeParseJson<{ok?: boolean; error?: string}>(res);
+          if (!res.ok) throw new Error(parsed.errorMessage || 'INVALID_CODE');
           setInfo('Password updated. You can sign in now.');
           setTab('login');
           setResetStage('request');
@@ -143,13 +159,13 @@ export const AuthView: React.FC = () => {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({code: verifyCode}),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'INVALID_CODE');
+    const parsed = await safeParseJson<{user?: {role?: string}; error?: string}>(res);
+    if (!res.ok || !parsed.data?.user) {
+      setError(parsed.errorMessage || 'INVALID_CODE');
       return;
     }
     setPendingVerify(false);
-    setView(data.user.role === 'partner' ? 'partner' : 'dashboard');
+    setView(parsed.data.user.role === 'partner' ? 'partner' : 'dashboard');
   };
 
   const handleOAuthClick = async (provider: 'google' | 'apple') => {

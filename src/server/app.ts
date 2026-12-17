@@ -123,29 +123,44 @@ function blockLocalAuthWhenSupabaseActive(_req: Request, res: Response, next: Ne
 }
 
 function mapGeminiError(error: unknown): {status: number; message: string; code: string} {
-  const err = error as Error & {status?: number; code?: string};
+  const err = error as Error & {status?: number; code?: string; name?: string};
   const msg = err?.message || 'AI request failed.';
   if (err?.code === 'MISSING_API_KEY') {
     return {
       status: 503,
       code: 'MISSING_API_KEY',
       message:
-        'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to enable live Gemini AI responses.',
+        'GEMINI_API_KEY is not configured. Add it in Vercel Environment Variables or Settings > Secrets to enable live Gemini AI responses.',
     };
   }
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || err?.status === 403) {
     return {
       status: 403,
       code: 'API_KEY_INVALID',
-      message: 'Gemini API key was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Gemini API key was rejected. Please verify GEMINI_API_KEY in Vercel Environment Variables.',
     };
   }
-  if (msg.includes('RESOURCE_EXHAUSTED') || err?.status === 429) {
+  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota') || err?.status === 429) {
     return {
       status: 429,
       code: 'QUOTA_EXCEEDED',
       message:
-        'Gemini API rate or quota limit reached. Please retry shortly or check Settings > Secrets.',
+        'Gemini API rate or daily quota limit reached on this key. Please retry in a minute or check billing/quota for GEMINI_API_KEY in Google AI Studio.',
+    };
+  }
+  if (
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    msg.toLowerCase().includes('timeout') ||
+    msg.toLowerCase().includes('timed out') ||
+    err?.status === 408 ||
+    err?.status === 504
+  ) {
+    return {
+      status: 504,
+      code: 'AI_TIMEOUT',
+      message:
+        'Gemini AI or live external search took too long to respond. Please retry with a shorter query.',
     };
   }
   if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand') || err?.status === 503) {
@@ -153,6 +168,13 @@ function mapGeminiError(error: unknown): {status: number; message: string; code:
       status: 503,
       code: 'MODEL_OVERLOADED',
       message: 'Gemini AI is experiencing temporary high demand. Please retry in a few seconds.',
+    };
+  }
+  if (err?.status === 400 || msg.includes('INVALID_ARGUMENT')) {
+    return {
+      status: 400,
+      code: 'AI_BAD_REQUEST',
+      message: 'Gemini rejected the request format (e.g., unsupported attachment). Please try again with plain text or a smaller image.',
     };
   }
   return {status: 500, code: 'AI_ERROR', message: msg};
@@ -511,7 +533,7 @@ export function createApiApp(): Express {
         status: 'ok',
         latencyMs,
         summary: message.trim().slice(0, 80),
-      });
+      }).catch(() => {});
       res.json(result);
     } catch (error) {
       const mapped = mapGeminiError(error);
@@ -532,7 +554,7 @@ export function createApiApp(): Express {
         status: 'error',
         latencyMs,
         summary: mapped.code,
-      });
+      }).catch(() => {});
       res.status(mapped.status).json({error: mapped.message, code: mapped.code});
     }
   });
@@ -574,7 +596,7 @@ export function createApiApp(): Express {
           status: 'ok',
           latencyMs,
           summary: `${vehicle.make} ${vehicle.model} (${analysis.urgency})`,
-        }),
+        }).catch(() => {}),
         persistSupabaseAuditLog({
           actorId: req.authSource === 'supabase' ? req.authUser?.id : null,
           actorEmail: actor,
@@ -582,7 +604,7 @@ export function createApiApp(): Express {
           action: 'DISPATCH_ANALYZED',
           entityType: 'dispatch_request',
           metadata: {vehicle: `${vehicle.make} ${vehicle.model}`, urgency: analysis.urgency},
-        }),
+        }).catch(() => {}),
       ]);
       res.json({analysis});
     } catch (error) {
@@ -633,7 +655,7 @@ export function createApiApp(): Express {
         status: 'ok',
         latencyMs,
         summary: `Compared ${quotes.length} quotes`,
-      });
+      }).catch(() => {});
       res.json({comparison});
     } catch (error) {
       const mapped = mapGeminiError(error);
@@ -676,7 +698,7 @@ export function createApiApp(): Express {
         entityType: 'dispatch_request',
         entityId: String(requestId),
         metadata: {targetsCount: targets.length, providers: outcome.providerSummary},
-      });
+      }).catch(() => {});
 
       res.json(outcome);
     } catch (error) {
@@ -793,6 +815,49 @@ export function createApiApp(): Express {
       }
     }
   );
+
+  // Guarantee every unknown /api/* route returns structured JSON (never HTML or plain text)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      error: 'API endpoint not found.',
+      code: 'API_NOT_FOUND',
+    });
+  });
+
+  // Global Express JSON error handler (catches malformed JSON body, payload-too-large, or unexpected errors)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const e = err as {status?: number; statusCode?: number; type?: string; message?: string};
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      res.status(413).json({
+        error: 'Request payload is too large. Please upload a smaller image or document.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    if (e instanceof SyntaxError || e?.type === 'entity.parse.failed') {
+      res.status(400).json({
+        error: 'Malformed JSON request body.',
+        code: 'INVALID_JSON',
+      });
+      return;
+    }
+    const status = e?.status || e?.statusCode || 500;
+    if (req.path.startsWith('/api')) {
+      res.status(status).json({
+        error: e?.message || 'Unexpected internal server error.',
+        code: 'INTERNAL_SERVER_ERROR',
+      });
+      return;
+    }
+    res.status(status).json({
+      error: e?.message || 'Unexpected server error.',
+      code: 'SERVER_ERROR',
+    });
+  });
 
   return app;
 }

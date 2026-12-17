@@ -53,8 +53,107 @@ function getGeminiClient(): GoogleGenAI {
   }
   return new GoogleGenAI({
     apiKey,
-    httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+    httpOptions: {
+      headers: {'User-Agent': 'aistudio-build'},
+      timeout: 20_000,
+    },
   });
+}
+
+function isQuotaOrOverloadError(err: unknown): boolean {
+  const e = err as Error & {status?: number};
+  const msg = e?.message || '';
+  return (
+    e?.status === 429 ||
+    e?.status === 503 ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Rate limit') ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE')
+  );
+}
+
+function isToolArgumentError(err: unknown): boolean {
+  const e = err as Error & {status?: number};
+  const msg = e?.message || '';
+  return e?.status === 400 || msg.includes('INVALID_ARGUMENT');
+}
+
+type InteractionCreateParams = Parameters<GoogleGenAI['interactions']['create']>[0];
+type NonStreamingInteraction = Exclude<
+  Awaited<ReturnType<GoogleGenAI['interactions']['create']>>,
+  AsyncIterable<unknown>
+>;
+
+interface FastInteractionParams {
+  input: unknown;
+  system_instruction?: string;
+  tools?: unknown[];
+  generation_config?: Record<string, unknown>;
+  response_format?: Record<string, unknown>;
+  store?: boolean;
+  preferredModel?: string;
+}
+
+/**
+ * Calls ai.interactions.create with {maxRetries: 0} so Vercel serverless never hangs 30-45s on SDK backoff.
+ * Automatically falls back from gemini-4-hydrogen to gemini-3.5-flash-lite on 429/503.
+ */
+async function createInteractionFast(
+  ai: GoogleGenAI,
+  params: FastInteractionParams
+): Promise<{interaction: NonStreamingInteraction; model: string}> {
+  const {preferredModel, ...rest} = params;
+  const primaryModel = preferredModel || 'gemini-4-hydrogen';
+  const reqOpts = {maxRetries: 0};
+
+  try {
+    const interaction = (await ai.interactions.create(
+      {
+        ...rest,
+        model: primaryModel,
+      } as InteractionCreateParams,
+      reqOpts
+    )) as NonStreamingInteraction;
+    return {interaction, model: primaryModel};
+  } catch (primaryErr) {
+    // If primary model is rate-limited or overloaded, try gemini-3.5-flash-lite (separate quota pool)
+    if (isQuotaOrOverloadError(primaryErr) && primaryModel !== 'gemini-3.5-flash-lite') {
+      const fallbackModel = 'gemini-3.5-flash-lite';
+      const fallbackParams = {
+        ...rest,
+        model: fallbackModel,
+        generation_config: {thinking_level: 'minimal' as const},
+      } as InteractionCreateParams;
+      const interaction = (await ai.interactions.create(
+        fallbackParams,
+        reqOpts
+      )) as NonStreamingInteraction;
+      return {interaction, model: fallbackModel};
+    }
+
+    // If combined google_search + custom function tools trigger a 400 on a specific tier, retry with function tools only
+    if (
+      isToolArgumentError(primaryErr) &&
+      Array.isArray(rest.tools) &&
+      rest.tools.some((t) => (t as {type?: string}).type === 'google_search') &&
+      rest.tools.some((t) => (t as {type?: string}).type === 'function')
+    ) {
+      const fnOnlyTools = rest.tools.filter((t) => (t as {type?: string}).type === 'function');
+      const interaction = (await ai.interactions.create(
+        {
+          ...rest,
+          model: primaryModel,
+          tools: fnOnlyTools,
+        } as InteractionCreateParams,
+        reqOpts
+      )) as NonStreamingInteraction;
+      return {interaction, model: primaryModel};
+    }
+
+    throw primaryErr;
+  }
 }
 
 const LANG_LABEL: Record<SupportedLang, string> = {
@@ -336,7 +435,7 @@ export async function runCarAssistantChat(params: {
   attachments?: ChatAttachment[];
 }): Promise<{reply: string; model: string; sources: GroundedSource[]; toolsUsed: string[]}> {
   const ai = getGeminiClient();
-  const model = 'gemini-4-hydrogen';
+  const startedAt = Date.now();
 
   const systemInstruction = [
     `You are My Car AI — a real personal automotive manager and repair dispatcher in Ukraine acting EXCLUSIVELY in the vehicle owner's interest.`,
@@ -353,7 +452,7 @@ export async function runCarAssistantChat(params: {
     `- NEVER invent fake СТО names, fake addresses, fake phone numbers, fake ratings, or fake prices. Only present real data returned by tools or Google Search.`,
     `CORE SAFETY & ADVOCACY RULES:`,
     `1. SAFETY FIRST: If the user mentions dangerous symptoms (brake failure/spongy pedal, steering loss, smoke/fire smell, overheating, fuel leak, sudden power loss, flashing red oil/brake/engine warning), lead IMMEDIATELY with concrete safety advice (pull over safely, do not drive, call roadside assistance/tow truck).`,
-    `2. HONEST DIAGNOSTICS: Never claim preliminary analysis or OBD-II lookup is a confirmed mechanical diagnosis. State likely causes, severity, and exact checks a technician should perform.`,
+    `2. HONEST DIAGNOSTICS: Never claim preliminary analysis or OBD-II lookup is a confirmed mechanical diagnosis. State likely causes, severity, clarifying questions, and exact checks a technician should perform.`,
     `3. OWNER ADVOCACY: Flag suspicious line items, duplicate labor, unclear parts pricing, or missing warranty terms when reviewing estimates.`,
     `4. NO FABRICATED OUTREACH: Never claim you already called a service center, booked an appointment, or sent Telegram/Viber/SMS messages unless actually sent via connected channels. Bookings, payments, and extra repairs always require explicit owner confirmation.`,
     `5. Keep responses crisp, structured, executive, and actionable.`,
@@ -412,33 +511,33 @@ export async function runCarAssistantChat(params: {
   };
 
   let conversationSteps: unknown[] = [...baseInputSteps];
-  let lastInteraction = await ai.interactions.create({
-    model,
-    input: conversationSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+  const firstTurn = await createInteractionFast(ai, {
+    input: conversationSteps as InteractionCreateParams['input'],
     system_instruction: systemInstruction,
     tools: ASSISTANT_TOOLS,
     generation_config: {thinking_level: 'low'},
     store: false,
   });
 
+  let activeModel = firstTurn.model;
+  let lastInteraction = firstTurn.interaction;
   collectMeta(lastInteraction.steps as unknown[] | undefined);
 
-  // Execute up to 2 rounds of live server function calls (stateless step replay)
-  for (let round = 0; round < 2; round++) {
-    const steps = (lastInteraction.steps ?? []) as Array<{
-      type?: string;
-      id?: string;
-      name?: string;
-      arguments?: Record<string, unknown>;
-    }>;
-    const functionCalls = steps.filter(
-      (s): s is {type: 'function_call'; id: string; name: string; arguments?: Record<string, unknown>} =>
-        s.type === 'function_call' && Boolean(s.id) && Boolean(s.name)
-    );
-    if (functionCalls.length === 0) break;
+  // Execute function calls in parallel (bounded to stay well within Vercel serverless timeout)
+  const steps = (lastInteraction.steps ?? []) as Array<{
+    type?: string;
+    id?: string;
+    name?: string;
+    arguments?: Record<string, unknown>;
+  }>;
+  const functionCalls = steps.filter(
+    (s): s is {type: 'function_call'; id: string; name: string; arguments?: Record<string, unknown>} =>
+      s.type === 'function_call' && Boolean(s.id) && Boolean(s.name)
+  );
 
+  if (functionCalls.length > 0 && Date.now() - startedAt < 18_000) {
     const resultSteps = await Promise.all(
-      functionCalls.map(async (call) => {
+      functionCalls.slice(0, 4).map(async (call) => {
         try {
           const outcome = await executeAssistantFunctionCall(
             call.name,
@@ -465,14 +564,19 @@ export async function runCarAssistantChat(params: {
     );
 
     conversationSteps = [...conversationSteps, ...(lastInteraction.steps ?? []), ...resultSteps];
-    lastInteraction = await ai.interactions.create({
-      model,
-      input: conversationSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+    const secondTurn = await createInteractionFast(ai, {
+      preferredModel: activeModel,
+      input: conversationSteps as InteractionCreateParams['input'],
       system_instruction: systemInstruction,
       tools: ASSISTANT_TOOLS,
-      generation_config: {thinking_level: 'low'},
+      generation_config:
+        activeModel === 'gemini-3.5-flash-lite'
+          ? {thinking_level: 'minimal'}
+          : {thinking_level: 'low'},
       store: false,
     });
+    activeModel = secondTurn.model;
+    lastInteraction = secondTurn.interaction;
     collectMeta(lastInteraction.steps as unknown[] | undefined);
   }
 
@@ -482,7 +586,7 @@ export async function runCarAssistantChat(params: {
 
   return {
     reply: lastInteraction.output_text?.trim() || '',
-    model,
+    model: activeModel,
     sources: Array.from(allSources.values()),
     toolsUsed: Array.from(toolsUsedSet),
   };
@@ -499,7 +603,6 @@ export async function searchPartsViaWebGrounding(params: {
   language: SupportedLang;
 }): Promise<{summary: string; sources: GroundedSource[]; model: string}> {
   const ai = getGeminiClient();
-  const model = 'gemini-4-hydrogen';
 
   const prompt = [
     `Find real OEM part numbers, reputable aftermarket equivalents (Bosch, ATE, Brembo, Sachs, Lemförder, Mann, Mahle, KYB, TRW, etc.), and indicative current UAH prices in Ukraine (Exist.ua, Dok.ua, Avto.pro, Autodoc.ua, Inter Cars) for this request.`,
@@ -515,8 +618,7 @@ export async function searchPartsViaWebGrounding(params: {
     .filter(Boolean)
     .join('\n');
 
-  const interaction = await ai.interactions.create({
-    model,
+  const {interaction, model} = await createInteractionFast(ai, {
     input: prompt,
     system_instruction:
       'You are an automotive parts researcher for Ukrainian car owners. Use Google Search to locate real OEM references and indicative UAH prices. Never guarantee exact VIN fitment without a licensed TecDoc/OEM catalog.',
@@ -544,7 +646,6 @@ export async function searchUkraineServicesViaMapsGrounding(params: {
   language: SupportedLang;
 }): Promise<{summary: string; places: GroundedMapPlace[]; model: string}> {
   const ai = getGeminiClient();
-  const model = 'gemini-4-hydrogen';
 
   const mapsTool: {type: 'google_maps'; latitude?: number; longitude?: number} = {
     type: 'google_maps',
@@ -568,8 +669,7 @@ export async function searchUkraineServicesViaMapsGrounding(params: {
     .filter(Boolean)
     .join('\n');
 
-  const interaction = await ai.interactions.create({
-    model,
+  const {interaction, model} = await createInteractionFast(ai, {
     input: prompt,
     system_instruction:
       'You are My Car AI Service Finder. Use Google Maps grounding to find real, currently operating automotive repair centers in Ukraine. Never fabricate addresses, phone numbers, or ratings.',
@@ -596,6 +696,15 @@ export interface DispatchAnalysisResult {
   diagnosticChecklist: string[];
 }
 
+function safeParseStructuredJson<T>(raw: string): T {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned || '{}') as T;
+}
+
 export async function analyzeDispatchRequest(params: {
   symptom: string;
   locationCity: string;
@@ -604,7 +713,6 @@ export async function analyzeDispatchRequest(params: {
   vehicle: VehicleContext;
 }): Promise<DispatchAnalysisResult> {
   const ai = getGeminiClient();
-  const model = 'gemini-4-hydrogen';
 
   const prompt = [
     `Analyze this vehicle repair dispatch request in ${LANG_LABEL[params.language]}.`,
@@ -616,8 +724,7 @@ export async function analyzeDispatchRequest(params: {
     `Make sure outreachMessageDraft is a concise, polite, professional inquiry that My Car AI would send to service centers on the owner's behalf asking for diagnostic fee, preliminary repair estimate, parts availability, timeline, and warranty terms — without inventing any confirmed diagnosis.`,
   ].join('\n');
 
-  const interaction = await ai.interactions.create({
-    model,
+  const {interaction} = await createInteractionFast(ai, {
     input: prompt,
     system_instruction:
       'You are My Car AI Repair Dispatcher. Represent only the vehicle owner. Never present preliminary analysis as a confirmed diagnosis. Always check for safety hazards first.',
@@ -653,7 +760,7 @@ export async function analyzeDispatchRequest(params: {
   });
 
   const raw = interaction.output_text?.trim() || '{}';
-  return JSON.parse(raw) as DispatchAnalysisResult;
+  return safeParseStructuredJson<DispatchAnalysisResult>(raw);
 }
 
 export interface QuoteComparisonAnalysis {
@@ -685,7 +792,6 @@ export async function compareRepairQuotes(params: {
   }>;
 }): Promise<QuoteComparisonAnalysis> {
   const ai = getGeminiClient();
-  const model = 'gemini-4-hydrogen';
 
   const prompt = [
     `Compare these automotive repair quotes objectively in ${LANG_LABEL[params.language]} for the owner.`,
@@ -695,8 +801,7 @@ export async function compareRepairQuotes(params: {
     `Explain which offer is most cost-effective, which has stronger warranty coverage, which is fastest, what conditions differ, and what the owner should clarify before approving. NEVER make the final choice on behalf of the owner.`,
   ].join('\n');
 
-  const interaction = await ai.interactions.create({
-    model,
+  const {interaction} = await createInteractionFast(ai, {
     input: prompt,
     system_instruction:
       'You are an independent automotive cost analyst acting solely for the car owner. Compare offers transparently and remind the owner that the final decision is theirs.',
@@ -730,5 +835,5 @@ export async function compareRepairQuotes(params: {
   });
 
   const raw = interaction.output_text?.trim() || '{}';
-  return JSON.parse(raw) as QuoteComparisonAnalysis;
+  return safeParseStructuredJson<QuoteComparisonAnalysis>(raw);
 }

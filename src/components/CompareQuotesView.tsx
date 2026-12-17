@@ -1,6 +1,7 @@
 import React, {useState} from 'react';
 import {AlertTriangle, CheckCircle2, Sparkles} from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 
 interface AIComparisonResult {
   summary: string;
@@ -51,9 +52,11 @@ export const CompareQuotesView: React.FC = () => {
           quotes: reqQuotes,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'AI comparison failed.');
-      setAiAnalysis(data.comparison);
+      const parsed = await safeParseJson<{comparison?: AIComparisonResult; error?: string}>(res);
+      if (!res.ok || !parsed.data?.comparison) {
+        throw new Error(parsed.errorMessage || 'AI comparison failed.');
+      }
+      setAiAnalysis(parsed.data.comparison);
     } catch (err) {
       setAiError((err as Error).message);
     } finally {

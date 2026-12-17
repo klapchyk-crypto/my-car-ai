@@ -1,6 +1,7 @@
 import React, {useEffect, useState} from 'react';
 import {Check, Lock, Shield, ShieldAlert, X} from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 import {getSupabaseClient} from '../lib/supabase';
 import {fetchUserProfile} from '../lib/supabaseData';
 import type {IntegrationStatusItem} from '../types';
@@ -50,9 +51,9 @@ export const AdminDashboardView: React.FC = () => {
 
   useEffect(() => {
     fetch('/api/admin/claim-status')
-      .then((r) => r.json())
-      .then((d) => {
-        if (d?.mode) setClaimMode(d.mode);
+      .then((r) => safeParseJson<{mode?: 'unclaimed' | 'claimed' | 'supabase_rbac'}>(r))
+      .then((parsed) => {
+        if (parsed.data?.mode) setClaimMode(parsed.data.mode);
       })
       .catch(() => {});
   }, []);
@@ -62,9 +63,9 @@ export const AdminDashboardView: React.FC = () => {
     fetch('/api/admin/overview', {
       headers: {Authorization: `Bearer ${authToken}`},
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d) setOverview(d);
+      .then((r) => (r.ok ? safeParseJson<ServerAdminOverview>(r) : null))
+      .then((parsed) => {
+        if (parsed?.data) setOverview(parsed.data);
       })
       .catch(() => {});
   }, [isAdmin, authToken]);
@@ -80,9 +81,11 @@ export const AdminDashboardView: React.FC = () => {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({email: adminEmail, passcode}),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Admin authentication failed');
-      setAuthSession(data.user, data.token, false);
+      const parsed = await safeParseJson<{user?: typeof user; token?: string; error?: string}>(res);
+      if (!res.ok || !parsed.data?.user || !parsed.data?.token) {
+        throw new Error(parsed.errorMessage || 'Admin authentication failed');
+      }
+      setAuthSession(parsed.data.user, parsed.data.token, false);
       setClaimMode('claimed');
       setPasscode('');
     } catch (err) {
@@ -122,7 +125,12 @@ export const AdminDashboardView: React.FC = () => {
             headers: {Authorization: `Bearer ${activeToken}`},
           });
           if (res.ok) {
-            const data = await res.json();
+            const parsedMe = await safeParseJson<{
+              user?: typeof user;
+              profileFound?: boolean;
+              profileError?: string;
+            }>(res);
+            const data = parsedMe.data;
             serverProfileFound = data?.profileFound;
             serverProfileError = data?.profileError;
             if (data?.user && data.user.role === 'admin') {

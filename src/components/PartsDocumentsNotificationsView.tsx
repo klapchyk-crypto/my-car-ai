@@ -1,6 +1,7 @@
 import React, {useState} from 'react';
 import {AlertTriangle, Bell, Check, Download, ExternalLink, FileText, Package, Plus, Search, Trash2, Upload} from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 import type {VehicleDocument} from '../types';
 
 export const PartsFinderView: React.FC = () => {
@@ -51,7 +52,26 @@ export const PartsFinderView: React.FC = () => {
           language,
         }),
       });
-      const data = await res.json();
+      const parsed = await safeParseJson<{
+        catalogStatus?: string;
+        note?: string;
+        vinDecode?: Record<string, string> | null;
+        recalls?: Array<{campaignNumber: string; component: string; summary: string; remedy?: string}>;
+        catalogResults?: unknown[];
+        webSearch?: {summary: string; sources: Array<{title?: string; url: string}>} | null;
+      }>(res);
+      if (!res.ok || !parsed.data) {
+        setLookupResult({
+          catalogStatus: 'error',
+          note: parsed.errorMessage || 'Server lookup unavailable.',
+          vinDecode: null,
+          recalls: [],
+          catalogResults: [],
+          webSearch: null,
+        });
+        return;
+      }
+      const data = parsed.data;
       setLookupResult({
         catalogStatus: data.catalogStatus || 'not_configured',
         note: data.note || 'Catalog check completed.',

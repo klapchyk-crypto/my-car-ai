@@ -559,7 +559,7 @@ export async function searchNearbyServiceCenters(params: {
         'User-Agent': 'MyCarAI/1.0 (https://my-car-ai-g2be.vercel.app)',
         'Accept-Language': 'uk,ru,en',
       },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(4500),
     });
 
     if (resp.ok) {
@@ -666,7 +666,7 @@ export async function fetchNhtsaRecalls(params: {
     const url = `https://api.nhtsa.gov/recalls/recallsByVehicle?make=${encodeURIComponent(
       make
     )}&model=${encodeURIComponent(model)}&modelYear=${encodeURIComponent(year)}`;
-    const resp = await fetch(url, {signal: AbortSignal.timeout(7000)});
+    const resp = await fetch(url, {signal: AbortSignal.timeout(4500)});
     if (!resp.ok) return [];
     const json = (await resp.json()) as {
       results?: Array<{
@@ -707,52 +707,59 @@ export async function lookupPartsAndVin(params: {
   const catalogKey = envStr('PARTS_CATALOG_API_KEY');
   const catalogUrl = envStr('PARTS_CATALOG_API_URL');
 
-  let vinDecode: Record<string, string> | null = null;
-  if (cleanVin.length === 17) {
+  const vinPromise = (async (): Promise<Record<string, string> | null> => {
+    if (cleanVin.length !== 17) return null;
     try {
       const resp = await fetch(
         `https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValuesExtended/${encodeURIComponent(cleanVin)}?format=json`,
-        {signal: AbortSignal.timeout(8000)}
+        {signal: AbortSignal.timeout(4500)}
       );
-      if (resp.ok) {
-        const json = (await resp.json()) as {Results?: Array<Record<string, string>>};
-        const row = json.Results?.[0];
-        if (row && (row.Make || row.Model || row.Manufacturer)) {
-          vinDecode = {
-            vin: cleanVin,
-            make: row.Make || '',
-            model: row.Model || '',
-            year: row.ModelYear || '',
-            trim: row.Trim || row.Series || '',
-            bodyClass: row.BodyClass || row.VehicleType || '',
-            driveType: row.DriveType || '',
-            transmission: row.TransmissionStyle || '',
-            engineModel: row.EngineModel || '',
-            engineCylinders: row.EngineCylinders || '',
-            displacementL: row.DisplacementL || '',
-            engineHp: row.EngineHP || '',
-            fuelType: row.FuelTypePrimary || '',
-            manufacturer: row.Manufacturer || '',
-            plantCountry: row.PlantCountry || '',
-            plantCity: row.PlantCity || '',
-            errorCode: row.ErrorCode || '',
-            source: 'NHTSA vPIC Structural VIN Decode (Live US DOT API — Not an OEM parts fitment guarantee)',
-          };
-        }
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as {Results?: Array<Record<string, string>>};
+      const row = json.Results?.[0];
+      if (row && (row.Make || row.Model || row.Manufacturer)) {
+        return {
+          vin: cleanVin,
+          make: row.Make || '',
+          model: row.Model || '',
+          year: row.ModelYear || '',
+          trim: row.Trim || row.Series || '',
+          bodyClass: row.BodyClass || row.VehicleType || '',
+          driveType: row.DriveType || '',
+          transmission: row.TransmissionStyle || '',
+          engineModel: row.EngineModel || '',
+          engineCylinders: row.EngineCylinders || '',
+          displacementL: row.DisplacementL || '',
+          engineHp: row.EngineHP || '',
+          fuelType: row.FuelTypePrimary || '',
+          manufacturer: row.Manufacturer || '',
+          plantCountry: row.PlantCountry || '',
+          plantCity: row.PlantCity || '',
+          errorCode: row.ErrorCode || '',
+          source: 'NHTSA vPIC Structural VIN Decode (Live US DOT API — Not an OEM parts fitment guarantee)',
+        };
       }
     } catch {
       // Non-fatal if NHTSA is unreachable
     }
-  }
+    return null;
+  })();
 
-  const recallMake = vinDecode?.make || params.make || '';
-  const recallModel = vinDecode?.model || params.model || '';
-  const recallYear = vinDecode?.year || params.year || '';
-  const recalls = await fetchNhtsaRecalls({
-    make: recallMake,
-    model: recallModel,
-    year: recallYear,
-  });
+  const earlyRecallsPromise =
+    params.make && params.model && params.year
+      ? fetchNhtsaRecalls({make: params.make, model: params.model, year: params.year})
+      : Promise.resolve([] as NhtsaRecallItem[]);
+
+  const [vinDecode, earlyRecalls] = await Promise.all([vinPromise, earlyRecallsPromise]);
+
+  let recalls = earlyRecalls;
+  if (recalls.length === 0 && vinDecode?.make && vinDecode?.model && vinDecode?.year) {
+    recalls = await fetchNhtsaRecalls({
+      make: vinDecode.make,
+      model: vinDecode.model,
+      year: vinDecode.year,
+    });
+  }
 
   if (catalogKey && catalogUrl) {
     try {
@@ -761,7 +768,7 @@ export async function lookupPartsAndVin(params: {
       if (params.query) url.searchParams.set('q', params.query.trim().slice(0, 120));
       const resp = await fetch(url.toString(), {
         headers: {Authorization: `Bearer ${catalogKey}`},
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(6000),
       });
       if (resp.ok) {
         const catalogData = await resp.json();

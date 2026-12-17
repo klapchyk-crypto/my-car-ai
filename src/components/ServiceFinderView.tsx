@@ -1,6 +1,7 @@
 import React, {useMemo, useState} from 'react';
 import {Crosshair, ExternalLink, Globe, MapPin, Phone, Search, ShieldCheck} from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 
 interface LivePlace {
   id: string;
@@ -98,8 +99,10 @@ export const ServiceFinderView: React.FC = () => {
         params.set('lng', String(coords.lng));
       }
 
-      const [nearbyRes, aiMapsRes] = await Promise.all([
-        fetch(`/api/services/nearby?${params.toString()}`).then((r) => (r.ok ? r.json() : null)),
+      const [nearbyParsed, aiMapsParsed] = await Promise.all([
+        fetch(`/api/services/nearby?${params.toString()}`)
+          .then((r) => safeParseJson<{places?: LivePlace[]; message?: string}>(r))
+          .catch(() => null),
         fetch('/api/services/ai-search', {
           method: 'POST',
           headers: {
@@ -114,9 +117,11 @@ export const ServiceFinderView: React.FC = () => {
             language,
           }),
         })
-          .then((r) => (r.ok ? r.json() : null))
+          .then((r) => safeParseJson<MapsGroundedResult>(r))
           .catch(() => null),
       ]);
+      const nearbyRes = nearbyParsed?.data || null;
+      const aiMapsRes = aiMapsParsed && !aiMapsParsed.errorMessage ? aiMapsParsed.data : null;
 
       const foundPlaces: LivePlace[] = Array.isArray(nearbyRes?.places) ? nearbyRes.places : [];
       setLivePlaces(foundPlaces);

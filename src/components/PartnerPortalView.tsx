@@ -12,6 +12,7 @@ export const PartnerPortalView: React.FC = () => {
     submitPartnerApplication,
     partnerApplications,
     addNotification,
+    setView,
   } = useApp();
 
   const [tab, setTab] = useState<'requests' | 'register'>('requests');
@@ -28,6 +29,10 @@ export const PartnerPortalView: React.FC = () => {
 
   // Quote submission state
   const [activeReqId, setActiveReqId] = useState(dispatchRequests[0]?.id || '');
+  const selectedReqId =
+    activeReqId && dispatchRequests.some((r) => r.id === activeReqId)
+      ? activeReqId
+      : dispatchRequests[0]?.id || '';
   const [partnerSenderName, setPartnerSenderName] = useState('Kyiv Precision Partner Garage');
   const [diagCost, setDiagCost] = useState(1000);
   const [partsCost, setPartsCost] = useState(12500);
@@ -56,9 +61,9 @@ export const PartnerPortalView: React.FC = () => {
 
   const handleSubmitQuote = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeReqId) return;
+    if (!selectedReqId) return;
     addQuote({
-      requestId: activeReqId,
+      requestId: selectedReqId,
       serviceCenterId: 'partner-live',
       serviceName: partnerSenderName.trim() || 'Partner Garage',
       address: `${city} · Partner Portal`,
@@ -77,7 +82,7 @@ export const PartnerPortalView: React.FC = () => {
       receivedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       isDemo: false,
     });
-    updateDispatchRequest(activeReqId, {currentStep: 'quotes'});
+    updateDispatchRequest(selectedReqId, {currentStep: 'quotes'});
     addNotification({
       type: 'quote',
       title: `New Partner Quote: ${partnerSenderName}`,
@@ -127,9 +132,22 @@ export const PartnerPortalView: React.FC = () => {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Request List */}
           <div className="lg:col-span-5 space-y-3">
-            {dispatchRequests.map((req) => {
-              const car = vehicles.find((v) => v.id === req.vehicleId);
-              const active = activeReqId === req.id;
+            {dispatchRequests.length === 0 ? (
+              <div className="surface-obsidian rounded-2xl p-6 space-y-3 text-xs text-slate-400">
+                <p className="text-sm font-semibold text-white">No incoming repair requests yet</p>
+                <p>Create a structured request in Repair Dispatcher first, then submit partner quotes here.</p>
+                <button
+                  type="button"
+                  onClick={() => setView('dispatcher')}
+                  className="liquid-btn-primary px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  Open Repair Dispatcher
+                </button>
+              </div>
+            ) : (
+              dispatchRequests.map((req) => {
+                const car = vehicles.find((v) => v.id === req.vehicleId);
+                const active = selectedReqId === req.id;
               return (
                 <button
                   key={req.id}
@@ -171,7 +189,8 @@ export const PartnerPortalView: React.FC = () => {
                   )}
                 </button>
               );
-            })}
+              })
+            )}
           </div>
 
           {/* Submit Structured Quote Form */}
@@ -264,7 +283,8 @@ export const PartnerPortalView: React.FC = () => {
 
             <button
               type="submit"
-              className="liquid-btn-primary inline-flex items-center gap-2 px-6 py-3 rounded-xl text-xs font-semibold cursor-pointer"
+              disabled={!selectedReqId}
+              className="liquid-btn-primary inline-flex items-center gap-2 px-6 py-3 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-40"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Publish Quote to Owner</span>

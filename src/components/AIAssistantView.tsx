@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 import {createUuid} from '../lib/supabaseData';
 import type {ChatMessage} from '../types';
 import {AICoreOrb, type AICoreState} from './AICoreOrb';
@@ -261,10 +262,16 @@ export const AIAssistantView: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Gemini AI service returned an error.');
+      const parsed = await safeParseJson<{
+        reply?: string;
+        sources?: Array<{title?: string; url: string}>;
+        toolsUsed?: string[];
+        error?: string;
+      }>(res);
+      if (!res.ok || !parsed.data) {
+        throw new Error(parsed.errorMessage || 'Gemini AI service returned an error.');
       }
+      const data = parsed.data;
 
       const aiMsg: ChatMessage = {
         id: `msg-a-${Date.now()}`,

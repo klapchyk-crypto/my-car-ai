@@ -10,6 +10,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {safeParseJson} from '../lib/safeFetch';
 import {createUuid} from '../lib/supabaseData';
 import type {DispatchRequest, DispatchStep} from '../types';
 
@@ -81,8 +82,11 @@ export const RepairDispatcherView: React.FC = () => {
           vehicle: targetVehicle,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Analysis failed.');
+      const parsed = await safeParseJson<{analysis?: DispatchRequest['analysis']; error?: string}>(res);
+      if (!res.ok || !parsed.data?.analysis) {
+        throw new Error(parsed.errorMessage || 'Analysis failed.');
+      }
+      const data = parsed.data;
 
       const matched = serviceCenters
         .filter((s) => s.city === city || s.brands.includes(targetVehicle.make))
@@ -145,11 +149,11 @@ export const RepairDispatcherView: React.FC = () => {
           })),
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const parsedOutreach = await safeParseJson<{results?: DispatchRequest['outreachLogs']}>(res);
+      if (res.ok && parsedOutreach.data) {
         updateDispatchRequest(req.id, {
           outreachApprovedByOwner: true,
-          outreachLogs: data.results || [],
+          outreachLogs: parsedOutreach.data.results || [],
           currentStep: 'outreach',
         });
         return;
