@@ -1,0 +1,6 @@
+{
+  "name": "My Car AI",
+  "description": "Personal AI car manager and intelligent repair dispatcher acting exclusively in the vehicle owner's interest.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
