@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
   AlertTriangle,
+  ExternalLink,
   Mic,
   MicOff,
   Paperclip,
@@ -35,6 +36,7 @@ export const AIAssistantView: React.FC = () => {
   const {
     t,
     language,
+    user,
     vehicles,
     primaryVehicle,
     expenses,
@@ -237,6 +239,7 @@ export const AIAssistantView: React.FC = () => {
         body: JSON.stringify({
           message: userMsg.text,
           language,
+          userCity: user?.city,
           vehicle: activeVehicle
             ? {
                 make: activeVehicle.make,
@@ -268,6 +271,8 @@ export const AIAssistantView: React.FC = () => {
         role: 'assistant',
         text: data.reply || 'No response received.',
         timestamp: new Date().toTimeString().slice(0, 5),
+        sources: Array.isArray(data.sources) ? data.sources : undefined,
+        toolsUsed: Array.isArray(data.toolsUsed) ? data.toolsUsed : undefined,
       };
 
       setConversations((prev) =>
@@ -437,6 +442,27 @@ export const AIAssistantView: React.FC = () => {
                   </div>
                 )}
                 <div>{msg.text}</div>
+                {msg.toolsUsed && msg.toolsUsed.length > 0 && (
+                  <div className="mt-3 pt-2.5 border-t border-white/[0.08] text-[11px] font-mono text-sky-300">
+                    Live sources queried: {msg.toolsUsed.join(' · ')}
+                  </div>
+                )}
+                {msg.sources && msg.sources.length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    {msg.sources.slice(0, 6).map((src) => (
+                      <a
+                        key={src.url}
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1.5 text-[11px] text-sky-300 hover:text-white truncate"
+                      >
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{src.title || src.url}</span>
+                      </a>
+                    ))}
+                  </div>
+                )}
                 <div className="mt-2 text-[10px] font-mono text-slate-500 text-right">
                   {msg.timestamp}
                 </div>

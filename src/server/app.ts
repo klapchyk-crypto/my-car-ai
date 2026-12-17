@@ -30,6 +30,8 @@ import {
   analyzeDispatchRequest,
   compareRepairQuotes,
   runCarAssistantChat,
+  searchPartsViaWebGrounding,
+  searchUkraineServicesViaMapsGrounding,
   type SupportedLang,
 } from './gemini.ts';
 import {getIntegrationsStatus} from './integrations.ts';
@@ -50,6 +52,7 @@ interface AuthedRequest extends Request {
   authToken?: string;
   authSource?: 'supabase' | 'preview';
   profileFound?: boolean;
+  profileError?: string;
 }
 
 function extractBearer(req: Request): string | undefined {
@@ -70,6 +73,7 @@ async function resolveAuth(req: AuthedRequest): Promise<void> {
       req.authToken = token;
       req.authSource = 'supabase';
       req.profileFound = sbVerified.profileFound;
+      req.profileError = sbVerified.profileError;
     }
     return;
   }
@@ -244,6 +248,7 @@ export function createApiApp(): Express {
       user: req.authUser,
       source: req.authSource,
       profileFound: req.profileFound ?? true,
+      profileError: req.profileError,
     });
   });
 
@@ -471,7 +476,7 @@ export function createApiApp(): Express {
     const started = Date.now();
     const actor = req.authUser?.email || 'guest-preview';
     try {
-      const {message, language, vehicle, history, attachments} = req.body ?? {};
+      const {message, language, vehicle, userCity, history, attachments} = req.body ?? {};
       if (!message || typeof message !== 'string' || message.trim().length === 0) {
         res.status(400).json({error: 'Message is required.'});
         return;
@@ -481,6 +486,10 @@ export function createApiApp(): Express {
         message: message.trim().slice(0, 4000),
         language: lang,
         vehicle,
+        userCity:
+          typeof userCity === 'string' && userCity.trim()
+            ? userCity.trim().slice(0, 60)
+            : req.authUser?.city,
         history: Array.isArray(history) ? history : [],
         attachments: Array.isArray(attachments) ? attachments : [],
       });
@@ -688,14 +697,58 @@ export function createApiApp(): Express {
     }
   });
 
-  app.post('/api/parts/lookup', externalRateLimiter, async (req, res) => {
+  app.post('/api/services/ai-search', protectAuthedRoute, aiRateLimiter, async (req: AuthedRequest, res) => {
     try {
-      const {vin, query} = req.body ?? {};
+      const {city, query, lat, lng, language} = req.body ?? {};
+      const lang: SupportedLang = ['uk', 'ru', 'de', 'en'].includes(language) ? language : 'uk';
+      const targetCity =
+        typeof city === 'string' && city.trim() && city !== 'All'
+          ? city.trim().slice(0, 80)
+          : req.authUser?.city || 'Київ';
+      const result = await searchUkraineServicesViaMapsGrounding({
+        city: targetCity,
+        query: typeof query === 'string' ? query.trim().slice(0, 140) : undefined,
+        lat: typeof lat === 'number' ? lat : undefined,
+        lng: typeof lng === 'number' ? lng : undefined,
+        language: lang,
+      });
+      res.json(result);
+    } catch (error) {
+      const mapped = mapGeminiError(error);
+      res.status(mapped.status).json({error: mapped.message, code: mapped.code});
+    }
+  });
+
+  app.post('/api/parts/lookup', externalRateLimiter, async (req: AuthedRequest, res) => {
+    try {
+      const {vin, query, make, model, year, vehicleSummary, includeWebSearch, language} = req.body ?? {};
       const result = await lookupPartsAndVin({
         vin: typeof vin === 'string' ? vin : undefined,
         query: typeof query === 'string' ? query : undefined,
+        make: typeof make === 'string' ? make : undefined,
+        model: typeof model === 'string' ? model : undefined,
+        year: typeof year === 'number' || typeof year === 'string' ? year : undefined,
       });
-      res.json(result);
+
+      let webSearch: {summary: string; sources: Array<{title?: string; url: string}>; model: string} | null = null;
+      if (includeWebSearch && typeof query === 'string' && query.trim().length > 1) {
+        await resolveAuth(req);
+        if (!isSupabaseConfiguredOnServer || req.authUser) {
+          try {
+            const lang: SupportedLang = ['uk', 'ru', 'de', 'en'].includes(language) ? language : 'uk';
+            webSearch = await searchPartsViaWebGrounding({
+              vin: typeof vin === 'string' ? vin : undefined,
+              vehicleSummary: typeof vehicleSummary === 'string' ? vehicleSummary : undefined,
+              query: query.trim().slice(0, 160),
+              language: lang,
+            });
+          } catch {
+            webSearch = null;
+          }
+        }
+      }
+
+      res.json({...result, webSearch});
     } catch (error) {
       res.status(502).json({error: (error as Error).message});
     }

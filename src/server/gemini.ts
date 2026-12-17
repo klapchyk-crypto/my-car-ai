@@ -1,4 +1,9 @@
 import {GoogleGenAI} from '@google/genai';
+import {
+  fetchNhtsaRecalls,
+  lookupPartsAndVin,
+  searchNearbyServiceCenters,
+} from './externalAdapters.ts';
 
 export type SupportedLang = 'uk' | 'ru' | 'de' | 'en';
 
@@ -26,6 +31,17 @@ export interface ChatAttachment {
 export interface ChatTurn {
   role: 'user' | 'assistant';
   text: string;
+}
+
+export interface GroundedSource {
+  title?: string;
+  url: string;
+}
+
+export interface GroundedMapPlace {
+  name: string;
+  url: string;
+  reviewSnippets?: string[];
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -66,27 +82,284 @@ function formatVehicleSummary(vehicle?: VehicleContext | null): string {
   return parts.join(' | ') + history;
 }
 
+function extractUrlCitations(steps: unknown[] | undefined): GroundedSource[] {
+  const byUrl = new Map<string, GroundedSource>();
+  for (const rawStep of steps ?? []) {
+    const step = rawStep as {
+      type?: string;
+      content?: Array<{
+        type?: string;
+        annotations?: Array<{type?: string; url?: string; title?: string; name?: string}>;
+      }>;
+    };
+    if (step?.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block?.type === 'text') {
+          for (const ann of block.annotations ?? []) {
+            if ((ann?.type === 'url_citation' || ann?.type === 'place_citation') && ann.url) {
+              if (!byUrl.has(ann.url)) {
+                byUrl.set(ann.url, {
+                  url: ann.url,
+                  title: ann.title || ann.name || undefined,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byUrl.values()).slice(0, 10);
+}
+
+function extractMapsPlaces(steps: unknown[] | undefined): GroundedMapPlace[] {
+  const byUrl = new Map<string, GroundedMapPlace>();
+  for (const rawStep of steps ?? []) {
+    const step = rawStep as {
+      type?: string;
+      result?: Array<{
+        places?: Array<{name?: string; url?: string; review_snippets?: unknown[]}>;
+      }>;
+      content?: Array<{
+        type?: string;
+        annotations?: Array<{
+          type?: string;
+          url?: string;
+          title?: string;
+          name?: string;
+          review_snippets?: unknown[];
+        }>;
+      }>;
+    };
+
+    if (step?.type === 'google_maps_result') {
+      for (const res of step.result ?? []) {
+        for (const place of res.places ?? []) {
+          if (place?.url && !byUrl.has(place.url)) {
+            const snippets = Array.isArray(place.review_snippets)
+              ? place.review_snippets
+                  .map((s) =>
+                    typeof s === 'string'
+                      ? s
+                      : typeof (s as {text?: string})?.text === 'string'
+                        ? (s as {text: string}).text
+                        : ''
+                  )
+                  .filter(Boolean)
+                  .slice(0, 2)
+              : undefined;
+            byUrl.set(place.url, {
+              name: place.name || 'Google Maps Place',
+              url: place.url,
+              reviewSnippets: snippets && snippets.length > 0 ? snippets : undefined,
+            });
+          }
+        }
+      }
+    } else if (step?.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block?.type === 'text') {
+          for (const ann of block.annotations ?? []) {
+            if (ann?.type === 'place_citation' && ann.url && !byUrl.has(ann.url)) {
+              byUrl.set(ann.url, {
+                name: ann.name || ann.title || 'Google Maps Place',
+                url: ann.url,
+              });
+            } else if (ann?.type === 'url_citation' && ann.url && !byUrl.has(ann.url)) {
+              byUrl.set(ann.url, {
+                name: ann.title || 'Source',
+                url: ann.url,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byUrl.values()).slice(0, 12);
+}
+
+const ASSISTANT_TOOLS = [
+  {type: 'google_search' as const},
+  {
+    type: 'function' as const,
+    name: 'decode_vin_and_check_recalls',
+    description:
+      'Decode a 17-character VIN using the live NHTSA vPIC database and check official NHTSA safety recalls by VIN or Make/Model/Year.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vin: {
+          type: 'string',
+          description: '17-character Vehicle Identification Number (VIN), if provided.',
+        },
+        make: {type: 'string', description: 'Vehicle manufacturer make (e.g. BMW, Toyota, Volkswagen).'},
+        model: {type: 'string', description: 'Vehicle model name (e.g. 328i, Camry, Passat).'},
+        year: {type: 'integer', description: '4-digit model year (e.g. 2019).'},
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'search_parts_catalog',
+    description:
+      'Query the server VIN/OEM/TecDoc parts catalog adapter for a vehicle VIN and part query. Returns live licensed catalog data if configured, or honestly reports if TecDoc B2B API is not yet configured.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vin: {type: 'string', description: '17-character VIN if available.'},
+        query: {
+          type: 'string',
+          description: 'Part name, OEM part number, or SKU (e.g. front brake pads, 04465-33471).',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'search_ukraine_service_centers',
+    description:
+      'Search real automotive repair service centers (СТО) in a Ukrainian city using Google Places (when configured) or live OpenStreetMap Ukraine data.',
+    parameters: {
+      type: 'object',
+      properties: {
+        city: {
+          type: 'string',
+          description: 'Ukrainian city name (e.g. Київ, Львів, Одеса, Дніпро, Харків).',
+        },
+        query: {
+          type: 'string',
+          description: 'Brand, specialization, or service keyword (e.g. BMW, Bosch, ходова, коробка передач).',
+        },
+      },
+      required: ['city'],
+    },
+  },
+];
+
+async function executeAssistantFunctionCall(
+  name: string,
+  args: Record<string, unknown>,
+  activeVehicle?: VehicleContext | null,
+  defaultCity?: string
+): Promise<{label: string; payload: unknown}> {
+  if (name === 'decode_vin_and_check_recalls') {
+    const vin = typeof args.vin === 'string' && args.vin.trim() ? args.vin.trim() : activeVehicle?.vin;
+    const make = typeof args.make === 'string' && args.make.trim() ? args.make.trim() : activeVehicle?.make;
+    const model =
+      typeof args.model === 'string' && args.model.trim() ? args.model.trim() : activeVehicle?.model;
+    const year =
+      typeof args.year === 'number' || typeof args.year === 'string'
+        ? args.year
+        : activeVehicle?.year;
+
+    const result = await lookupPartsAndVin({vin, make, model, year});
+    const recalls =
+      result.recalls.length > 0
+        ? result.recalls
+        : await fetchNhtsaRecalls({make, model, year});
+    return {
+      label: 'NHTSA vPIC & Recalls API',
+      payload: {
+        vinDecode: result.vinDecode,
+        recallsCount: recalls.length,
+        recalls: recalls.slice(0, 5),
+        note: result.vinDecode
+          ? 'Live NHTSA vPIC structural decode succeeded.'
+          : 'No 17-char VIN match returned by NHTSA vPIC (common for EU-only VINs; use Google Search for European specs).',
+      },
+    };
+  }
+
+  if (name === 'search_parts_catalog') {
+    const vin = typeof args.vin === 'string' && args.vin.trim() ? args.vin.trim() : activeVehicle?.vin;
+    const query = typeof args.query === 'string' ? args.query : '';
+    const result = await lookupPartsAndVin({
+      vin,
+      query,
+      make: activeVehicle?.make,
+      model: activeVehicle?.model,
+      year: activeVehicle?.year,
+    });
+    return {
+      label:
+        result.catalogStatus === 'connected'
+          ? 'Licensed TecDoc/OEM Catalog'
+          : 'Parts Catalog Check (TecDoc Not Connected)',
+      payload: {
+        catalogStatus: result.catalogStatus,
+        vinDecode: result.vinDecode,
+        catalogResults: Array.isArray(result.catalogResults)
+          ? result.catalogResults.slice(0, 10)
+          : [],
+        note: result.note,
+        guidance:
+          result.catalogStatus !== 'connected'
+            ? 'Licensed TecDoc API is NOT connected. Use google_search to find real OEM part numbers, reputable aftermarket equivalents, and indicative Ukrainian prices (Exist.ua, Dok.ua, Avto.pro, Autodoc), and explicitly warn the user to verify exact fitment by 17-char VIN before ordering.'
+            : undefined,
+      },
+    };
+  }
+
+  if (name === 'search_ukraine_service_centers') {
+    const city =
+      typeof args.city === 'string' && args.city.trim() ? args.city.trim() : defaultCity || 'Київ';
+    const query = typeof args.query === 'string' ? args.query : '';
+    const result = await searchNearbyServiceCenters({city, query});
+    return {
+      label:
+        result.provider === 'google_places'
+          ? 'Google Places Live (Ukraine)'
+          : 'OpenStreetMap Live (Ukraine)',
+      payload: {
+        provider: result.provider,
+        status: result.status,
+        message: result.message,
+        places: result.places.slice(0, 8),
+      },
+    };
+  }
+
+  return {
+    label: name,
+    payload: {error: `Unknown tool: ${name}`},
+  };
+}
+
 export async function runCarAssistantChat(params: {
   message: string;
   language: SupportedLang;
   vehicle?: VehicleContext | null;
+  userCity?: string;
   history?: ChatTurn[];
   attachments?: ChatAttachment[];
-}): Promise<{reply: string; model: string}> {
+}): Promise<{reply: string; model: string; sources: GroundedSource[]; toolsUsed: string[]}> {
   const ai = getGeminiClient();
   const model = 'gemini-4-hydrogen';
 
   const systemInstruction = [
-    `You are My Car AI — a personal automotive manager and repair dispatcher acting EXCLUSIVELY in the vehicle owner's interest (never on behalf of any service center).`,
+    `You are My Car AI — a real personal automotive manager and repair dispatcher in Ukraine acting EXCLUSIVELY in the vehicle owner's interest.`,
     `Always respond in ${LANG_LABEL[params.language] || LANG_LABEL.en}.`,
     `Active vehicle context: ${formatVehicleSummary(params.vehicle)}`,
-    `Core rules:`,
+    params.userCity ? `Owner city: ${params.userCity}` : null,
+    `LIVE EXTERNAL TOOLS & SEARCH RULES (CRITICAL):`,
+    `- You have LIVE Google Search (google_search) AND live server function tools:`,
+    `  1. decode_vin_and_check_recalls — real NHTSA vPIC VIN decoder & official NHTSA Safety Recalls API.`,
+    `  2. search_parts_catalog — checks licensed TecDoc/OEM catalog adapter (or reports honestly if TecDoc B2B API is not connected).`,
+    `  3. search_ukraine_service_centers — searches real auto service centers (СТО) in Ukraine (Google Places / OpenStreetMap Live).`,
+    `- ALWAYS invoke the relevant live tool(s) and/or google_search when the owner asks about: VIN/specs, OEM parts/equivalents/TecDoc, Ukrainian СТО/garages, OBD-II fault codes/TSBs/recalls, or repair & parts prices in Ukraine.`,
+    `- When licensed TecDoc API is not connected, explicitly state that licensed TecDoc B2B API is not yet connected, then provide real indicative OEM numbers, reputable aftermarket equivalents (Bosch, ATE, Brembo, Sachs, Lemförder, Mann, Mahle, etc.), and indicative UAH prices found via live Google Search (e.g. Exist.ua, Dok.ua, Avto.pro, Autodoc) with a clear note to confirm exact fitment by 17-char VIN before buying.`,
+    `- NEVER invent fake СТО names, fake addresses, fake phone numbers, fake ratings, or fake prices. Only present real data returned by tools or Google Search.`,
+    `CORE SAFETY & ADVOCACY RULES:`,
     `1. SAFETY FIRST: If the user mentions dangerous symptoms (brake failure/spongy pedal, steering loss, smoke/fire smell, overheating, fuel leak, sudden power loss, flashing red oil/brake/engine warning), lead IMMEDIATELY with concrete safety advice (pull over safely, do not drive, call roadside assistance/tow truck).`,
-    `2. HONEST DIAGNOSTICS: Never claim a preliminary symptom analysis is a confirmed mechanical diagnosis. Clearly explain likely causes, severity, and what a technician should inspect physically.`,
-    `3. OWNER ADVOCACY: When reviewing estimates or quotes, flag suspicious line items, duplicate labor, unclear parts pricing, or missing warranty terms. Give exact questions the owner should ask.`,
-    `4. NO FABRICATION: Never claim you already called a service center, booked an appointment, or received live quotes unless the user explicitly confirmed an action through a connected channel. Remind the owner that bookings, payments, and extra repairs always require their explicit confirmation.`,
-    `5. Keep responses crisp, structured, executive, and actionable (concise paragraphs or short bullet points, no filler).`,
-  ].join('\n');
+    `2. HONEST DIAGNOSTICS: Never claim preliminary analysis or OBD-II lookup is a confirmed mechanical diagnosis. State likely causes, severity, and exact checks a technician should perform.`,
+    `3. OWNER ADVOCACY: Flag suspicious line items, duplicate labor, unclear parts pricing, or missing warranty terms when reviewing estimates.`,
+    `4. NO FABRICATED OUTREACH: Never claim you already called a service center, booked an appointment, or sent Telegram/Viber/SMS messages unless actually sent via connected channels. Bookings, payments, and extra repairs always require explicit owner confirmation.`,
+    `5. Keep responses crisp, structured, executive, and actionable.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const priorTurns = (params.history ?? []).slice(-10).map((turn) =>
     turn.role === 'user'
@@ -118,21 +391,196 @@ export async function runCarAssistantChat(params: {
 
   currentContent.push({type: 'text', text: params.message});
 
-  const input =
-    priorTurns.length > 0
-      ? [...priorTurns, {type: 'user_input' as const, content: currentContent}]
-      : currentContent;
+  const baseInputSteps = [
+    ...priorTurns,
+    {type: 'user_input' as const, content: currentContent},
+  ];
+
+  const toolsUsedSet = new Set<string>();
+  const allSources = new Map<string, GroundedSource>();
+
+  const collectMeta = (steps: unknown[] | undefined) => {
+    for (const s of extractUrlCitations(steps)) {
+      allSources.set(s.url, s);
+    }
+    for (const rawStep of steps ?? []) {
+      const stepType = (rawStep as {type?: string})?.type || '';
+      if (stepType.includes('google_search')) {
+        toolsUsedSet.add('Google Search Live');
+      }
+    }
+  };
+
+  let conversationSteps: unknown[] = [...baseInputSteps];
+  let lastInteraction = await ai.interactions.create({
+    model,
+    input: conversationSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+    system_instruction: systemInstruction,
+    tools: ASSISTANT_TOOLS,
+    generation_config: {thinking_level: 'low'},
+    store: false,
+  });
+
+  collectMeta(lastInteraction.steps as unknown[] | undefined);
+
+  // Execute up to 2 rounds of live server function calls (stateless step replay)
+  for (let round = 0; round < 2; round++) {
+    const steps = (lastInteraction.steps ?? []) as Array<{
+      type?: string;
+      id?: string;
+      name?: string;
+      arguments?: Record<string, unknown>;
+    }>;
+    const functionCalls = steps.filter(
+      (s): s is {type: 'function_call'; id: string; name: string; arguments?: Record<string, unknown>} =>
+        s.type === 'function_call' && Boolean(s.id) && Boolean(s.name)
+    );
+    if (functionCalls.length === 0) break;
+
+    const resultSteps = await Promise.all(
+      functionCalls.map(async (call) => {
+        try {
+          const outcome = await executeAssistantFunctionCall(
+            call.name,
+            call.arguments || {},
+            params.vehicle,
+            params.userCity
+          );
+          toolsUsedSet.add(outcome.label);
+          return {
+            type: 'function_result' as const,
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(outcome.payload),
+          };
+        } catch (err) {
+          return {
+            type: 'function_result' as const,
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify({error: (err as Error).message}),
+          };
+        }
+      })
+    );
+
+    conversationSteps = [...conversationSteps, ...(lastInteraction.steps ?? []), ...resultSteps];
+    lastInteraction = await ai.interactions.create({
+      model,
+      input: conversationSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+      system_instruction: systemInstruction,
+      tools: ASSISTANT_TOOLS,
+      generation_config: {thinking_level: 'low'},
+      store: false,
+    });
+    collectMeta(lastInteraction.steps as unknown[] | undefined);
+  }
+
+  if (allSources.size > 0) {
+    toolsUsedSet.add('Google Search Live');
+  }
+
+  return {
+    reply: lastInteraction.output_text?.trim() || '',
+    model,
+    sources: Array.from(allSources.values()),
+    toolsUsed: Array.from(toolsUsedSet),
+  };
+}
+
+/**
+ * Live Web Reference Search for OEM part numbers, equivalents & Ukrainian UAH prices
+ * using Gemini Google Search grounding. Explicitly labeled as Live Web Search (not licensed TecDoc).
+ */
+export async function searchPartsViaWebGrounding(params: {
+  vin?: string;
+  vehicleSummary?: string;
+  query: string;
+  language: SupportedLang;
+}): Promise<{summary: string; sources: GroundedSource[]; model: string}> {
+  const ai = getGeminiClient();
+  const model = 'gemini-4-hydrogen';
+
+  const prompt = [
+    `Find real OEM part numbers, reputable aftermarket equivalents (Bosch, ATE, Brembo, Sachs, Lemförder, Mann, Mahle, KYB, TRW, etc.), and indicative current UAH prices in Ukraine (Exist.ua, Dok.ua, Avto.pro, Autodoc.ua, Inter Cars) for this request.`,
+    `Respond in ${LANG_LABEL[params.language] || LANG_LABEL.uk}.`,
+    params.vehicleSummary ? `Vehicle: ${params.vehicleSummary}` : null,
+    params.vin ? `VIN: ${params.vin}` : null,
+    `Part / OEM query: ${params.query}`,
+    `Rules:`,
+    `- Only cite real OEM numbers, brands, and price ranges found in live web search results.`,
+    `- Clearly note that this is a Live Web Reference Search (NOT a licensed TecDoc B2B API) and exact fitment must be verified by 17-char VIN before purchasing.`,
+    `- Present a clean, concise structured summary (OEM candidates, quality aftermarket equivalents, indicative UAH price range, compatibility notes).`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const interaction = await ai.interactions.create({
     model,
-    input,
-    system_instruction: systemInstruction,
+    input: prompt,
+    system_instruction:
+      'You are an automotive parts researcher for Ukrainian car owners. Use Google Search to locate real OEM references and indicative UAH prices. Never guarantee exact VIN fitment without a licensed TecDoc/OEM catalog.',
+    tools: [{type: 'google_search'}],
     generation_config: {thinking_level: 'low'},
     store: false,
   });
 
   return {
-    reply: interaction.output_text?.trim() || '',
+    summary: interaction.output_text?.trim() || '',
+    sources: extractUrlCitations(interaction.steps as unknown[] | undefined),
+    model,
+  };
+}
+
+/**
+ * Live Google Maps Grounding search for real Ukrainian service centers (СТО).
+ * Uses ONLY { type: 'google_maps' } (never combined with google_search or JSON response_format).
+ */
+export async function searchUkraineServicesViaMapsGrounding(params: {
+  city: string;
+  query?: string;
+  lat?: number;
+  lng?: number;
+  language: SupportedLang;
+}): Promise<{summary: string; places: GroundedMapPlace[]; model: string}> {
+  const ai = getGeminiClient();
+  const model = 'gemini-4-hydrogen';
+
+  const mapsTool: {type: 'google_maps'; latitude?: number; longitude?: number} = {
+    type: 'google_maps',
+  };
+  if (
+    typeof params.lat === 'number' &&
+    typeof params.lng === 'number' &&
+    !Number.isNaN(params.lat) &&
+    !Number.isNaN(params.lng)
+  ) {
+    mapsTool.latitude = params.lat;
+    mapsTool.longitude = params.lng;
+  }
+
+  const prompt = [
+    `Find real automotive repair workshops / service centers (СТО) in ${params.city}, Ukraine.`,
+    params.query ? `Focus / specialization / brand: ${params.query}` : null,
+    `Respond concisely in ${LANG_LABEL[params.language] || LANG_LABEL.uk}.`,
+    `List real service centers with their real street addresses, specializations, and what drivers note in reviews. Do not invent any phone numbers or ratings that are not in Google Maps.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const interaction = await ai.interactions.create({
+    model,
+    input: prompt,
+    system_instruction:
+      'You are My Car AI Service Finder. Use Google Maps grounding to find real, currently operating automotive repair centers in Ukraine. Never fabricate addresses, phone numbers, or ratings.',
+    tools: [mapsTool],
+    generation_config: {thinking_level: 'low'},
+    store: false,
+  });
+
+  return {
+    summary: interaction.output_text?.trim() || '',
+    places: extractMapsPlaces(interaction.steps as unknown[] | undefined),
     model,
   };
 }

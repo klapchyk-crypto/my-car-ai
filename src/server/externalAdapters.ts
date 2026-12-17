@@ -401,8 +401,49 @@ export async function executeDispatchOutreach(params: {
   return {results, providerSummary};
 }
 
+export interface LiveServicePlace {
+  id: string;
+  name: string;
+  address: string;
+  city?: string;
+  phone: string;
+  website?: string;
+  openingHours?: string;
+  rating: number | null;
+  ratingCount: number;
+  lat: number | null;
+  lng: number | null;
+  mapsUrl?: string;
+  provider: 'google_places' | 'openstreetmap_live';
+}
+
+const UKRAINE_CITY_COORDS: Record<string, {lat: number; lng: number; uaName: string}> = {
+  київ: {lat: 50.4501, lng: 30.5234, uaName: 'Київ'},
+  киев: {lat: 50.4501, lng: 30.5234, uaName: 'Київ'},
+  kyiv: {lat: 50.4501, lng: 30.5234, uaName: 'Київ'},
+  львів: {lat: 49.8397, lng: 24.0297, uaName: 'Львів'},
+  львов: {lat: 49.8397, lng: 24.0297, uaName: 'Львів'},
+  lviv: {lat: 49.8397, lng: 24.0297, uaName: 'Львів'},
+  одеса: {lat: 46.4825, lng: 30.7233, uaName: 'Одеса'},
+  одесса: {lat: 46.4825, lng: 30.7233, uaName: 'Одеса'},
+  odesa: {lat: 46.4825, lng: 30.7233, uaName: 'Одеса'},
+  дніпро: {lat: 48.4647, lng: 35.0462, uaName: 'Дніпро'},
+  днепр: {lat: 48.4647, lng: 35.0462, uaName: 'Дніпро'},
+  dnipro: {lat: 48.4647, lng: 35.0462, uaName: 'Дніпро'},
+  харків: {lat: 49.9935, lng: 36.2304, uaName: 'Харків'},
+  харьков: {lat: 49.9935, lng: 36.2304, uaName: 'Харків'},
+  kharkiv: {lat: 49.9935, lng: 36.2304, uaName: 'Харків'},
+  запоріжжя: {lat: 47.8388, lng: 35.1396, uaName: 'Запоріжжя'},
+  вінниця: {lat: 49.2331, lng: 28.4682, uaName: 'Вінниця'},
+  полтава: {lat: 49.5883, lng: 34.5514, uaName: 'Полтава'},
+  чернівці: {lat: 48.2921, lng: 25.9358, uaName: 'Чернівці'},
+  ужгород: {lat: 48.6208, lng: 22.2879, uaName: 'Ужгород'},
+};
+
 /**
- * Server-side Google Maps Places proxy for live nearby service center search.
+ * Server-side live search for real auto service centers in Ukraine.
+ * Uses Google Places API v1 when GOOGLE_MAPS_API_KEY is configured, and falls back
+ * to live OpenStreetMap Nominatim Ukraine data (honestly labeled, never fabricated).
  */
 export async function searchNearbyServiceCenters(params: {
   city?: string;
@@ -411,77 +452,257 @@ export async function searchNearbyServiceCenters(params: {
   lng?: number;
 }) {
   const apiKey = envStr('GOOGLE_MAPS_API_KEY');
-  if (!apiKey) {
-    return {
-      status: 'not_configured' as const,
-      requiredEnv: ['GOOGLE_MAPS_API_KEY'],
-      message: 'GOOGLE_MAPS_API_KEY is not configured on the server. Showing verified partner/demo directory.',
-      places: [],
-    };
-  }
+  const cityRaw = (params.city || '').trim();
+  const cityLookup = UKRAINE_CITY_COORDS[cityRaw.toLowerCase()];
+  const normalizedCity = cityLookup?.uaName || (cityRaw && cityRaw !== 'All' ? cityRaw : 'Київ');
+  const userQuery = (params.query || '').trim();
 
-  const textQuery = `${params.query?.trim() || 'автосервіс СТО car repair'} ${params.city?.trim() || 'Kyiv Ukraine'}`;
-  const body: Record<string, unknown> = {
-    textQuery,
-    maxResultCount: 10,
-  };
-  if (typeof params.lat === 'number' && typeof params.lng === 'number' && !Number.isNaN(params.lat) && !Number.isNaN(params.lng)) {
-    body.locationBias = {
-      circle: {
-        center: {latitude: params.lat, longitude: params.lng},
-        radius: 15000,
+  if (apiKey) {
+    const textQuery = `${userQuery || 'автосервіс СТО car repair'} ${normalizedCity} Ukraine`;
+    const body: Record<string, unknown> = {
+      textQuery,
+      maxResultCount: 10,
+    };
+    const biasLat = typeof params.lat === 'number' && !Number.isNaN(params.lat) ? params.lat : cityLookup?.lat;
+    const biasLng = typeof params.lng === 'number' && !Number.isNaN(params.lng) ? params.lng : cityLookup?.lng;
+    if (typeof biasLat === 'number' && typeof biasLng === 'number') {
+      body.locationBias = {
+        circle: {
+          center: {latitude: biasLat, longitude: biasLng},
+          radius: 18000,
+        },
+      };
+    }
+
+    const resp = await fetch('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask':
+          'places.id,places.displayName,places.formattedAddress,places.nationalPhoneNumber,places.rating,places.userRatingCount,places.location,places.googleMapsUri,places.websiteUri',
       },
+      body: JSON.stringify(body),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Google Places API error (${resp.status}): ${errText.slice(0, 180)}`);
+    }
+
+    const data = (await resp.json()) as {
+      places?: Array<{
+        id?: string;
+        displayName?: {text?: string};
+        formattedAddress?: string;
+        nationalPhoneNumber?: string;
+        rating?: number;
+        userRatingCount?: number;
+        location?: {latitude?: number; longitude?: number};
+        googleMapsUri?: string;
+        websiteUri?: string;
+      }>;
     };
-  }
 
-  const resp = await fetch('https://places.googleapis.com/v1/places:searchText', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': apiKey,
-      'X-Goog-FieldMask':
-        'places.id,places.displayName,places.formattedAddress,places.nationalPhoneNumber,places.rating,places.userRatingCount,places.location',
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`Google Places API error (${resp.status}): ${errText.slice(0, 180)}`);
-  }
-
-  const data = (await resp.json()) as {
-    places?: Array<{
-      id?: string;
-      displayName?: {text?: string};
-      formattedAddress?: string;
-      nationalPhoneNumber?: string;
-      rating?: number;
-      userRatingCount?: number;
-      location?: {latitude?: number; longitude?: number};
-    }>;
-  };
-
-  return {
-    status: 'connected' as const,
-    requiredEnv: ['GOOGLE_MAPS_API_KEY'],
-    places: (data.places || []).map((p) => ({
+    const places: LiveServicePlace[] = (data.places || []).map((p) => ({
       id: p.id || `gmap-${Math.random().toString(36).slice(2, 8)}`,
       name: p.displayName?.text || 'Service Center',
       address: p.formattedAddress || '',
+      city: normalizedCity,
       phone: p.nationalPhoneNumber || 'Not listed',
+      website: p.websiteUri,
       rating: typeof p.rating === 'number' ? p.rating : null,
       ratingCount: typeof p.userRatingCount === 'number' ? p.userRatingCount : 0,
       lat: p.location?.latitude ?? null,
       lng: p.location?.longitude ?? null,
-    })),
+      mapsUrl: p.googleMapsUri,
+      provider: 'google_places',
+    }));
+
+    return {
+      status: 'connected' as const,
+      provider: 'google_places' as const,
+      requiredEnv: ['GOOGLE_MAPS_API_KEY'],
+      message: `Google Places Live: found ${places.length} service centers in ${normalizedCity}.`,
+      places,
+    };
+  }
+
+  // Real live open-data fallback: OpenStreetMap Nominatim scoped strictly to Ukraine (countrycodes=ua)
+  try {
+    const searchTerm = userQuery
+      ? /сто|сервіс|сервис|bosch|auto|авто|шино|ремонт/i.test(userQuery)
+        ? `${userQuery} ${normalizedCity}`
+        : `СТО ${userQuery} ${normalizedCity}`
+      : `СТО автосервіс ${normalizedCity}`;
+
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+    url.searchParams.set('q', searchTerm);
+    url.searchParams.set('countrycodes', 'ua');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('extratags', '1');
+    url.searchParams.set('limit', '12');
+
+    const centerLat = typeof params.lat === 'number' && !Number.isNaN(params.lat) ? params.lat : cityLookup?.lat;
+    const centerLng = typeof params.lng === 'number' && !Number.isNaN(params.lng) ? params.lng : cityLookup?.lng;
+    if (typeof centerLat === 'number' && typeof centerLng === 'number') {
+      const delta = 0.25;
+      url.searchParams.set(
+        'viewbox',
+        `${(centerLng - delta).toFixed(4)},${(centerLat + delta).toFixed(4)},${(centerLng + delta).toFixed(4)},${(centerLat - delta).toFixed(4)}`
+      );
+    }
+
+    const resp = await fetch(url.toString(), {
+      headers: {
+        'User-Agent': 'MyCarAI/1.0 (https://my-car-ai-g2be.vercel.app)',
+        'Accept-Language': 'uk,ru,en',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (resp.ok) {
+      const rows = (await resp.json()) as Array<{
+        place_id: number;
+        osm_type?: string;
+        osm_id?: number;
+        lat: string;
+        lon: string;
+        name?: string;
+        display_name?: string;
+        address?: Record<string, string>;
+        extratags?: Record<string, string>;
+      }>;
+
+      const places: LiveServicePlace[] = rows
+        .filter((r) => Boolean(r.display_name || r.name))
+        .map((r) => {
+          const latNum = Number(r.lat);
+          const lngNum = Number(r.lon);
+          const road = r.address?.road || '';
+          const house = r.address?.house_number || '';
+          const addrCity = r.address?.city || r.address?.town || r.address?.village || normalizedCity;
+          const shortAddress =
+            road ? `${road}${house ? `, ${house}` : ''}, ${addrCity}` : r.display_name || addrCity;
+          const phone =
+            r.extratags?.phone ||
+            r.extratags?.['contact:phone'] ||
+            r.extratags?.mobile ||
+            'Not listed in OpenStreetMap';
+          const website = r.extratags?.website || r.extratags?.['contact:website'];
+          const openingHours = r.extratags?.opening_hours;
+          const mapsUrl =
+            !Number.isNaN(latNum) && !Number.isNaN(lngNum)
+              ? `https://www.google.com/maps/search/?api=1&query=${latNum},${lngNum}`
+              : undefined;
+
+          return {
+            id: `osm-${r.place_id}`,
+            name: r.name?.trim() || r.display_name?.split(',')[0]?.trim() || 'СТО (OpenStreetMap)',
+            address: shortAddress,
+            city: addrCity,
+            phone,
+            website,
+            openingHours,
+            rating: null,
+            ratingCount: 0,
+            lat: Number.isNaN(latNum) ? null : latNum,
+            lng: Number.isNaN(lngNum) ? null : lngNum,
+            mapsUrl,
+            provider: 'openstreetmap_live' as const,
+          };
+        });
+
+      return {
+        status: 'connected_open_data' as const,
+        provider: 'openstreetmap_live' as const,
+        requiredEnv: ['GOOGLE_MAPS_API_KEY'],
+        message:
+          places.length > 0
+            ? `OpenStreetMap Live (Ukraine): found ${places.length} real locations for "${searchTerm}". Connect GOOGLE_MAPS_API_KEY for Google ratings and phone numbers.`
+            : `OpenStreetMap Live (Ukraine): no exact matches for "${searchTerm}". Try searching by city name or use AI Maps Search.`,
+        places,
+      };
+    }
+  } catch {
+    // Fall through to honest not_configured message if OpenStreetMap times out
+  }
+
+  return {
+    status: 'not_configured' as const,
+    provider: 'none' as const,
+    requiredEnv: ['GOOGLE_MAPS_API_KEY'],
+    message:
+      'GOOGLE_MAPS_API_KEY is not configured and OpenStreetMap did not respond. Showing verified partner/demo directory.',
+    places: [] as LiveServicePlace[],
   };
 }
 
+export interface NhtsaRecallItem {
+  campaignNumber: string;
+  component: string;
+  summary: string;
+  consequence?: string;
+  remedy?: string;
+  reportDate?: string;
+  parkIt?: boolean;
+}
+
 /**
- * Server-side VIN structural decode + Licensed Parts Catalog adapter.
+ * Live NHTSA Safety Recalls API (free official US DOT database, useful for US-import & global models).
  */
-export async function lookupPartsAndVin(params: {vin?: string; query?: string}) {
+export async function fetchNhtsaRecalls(params: {
+  make?: string;
+  model?: string;
+  year?: number | string;
+}): Promise<NhtsaRecallItem[]> {
+  const make = (params.make || '').trim();
+  const model = (params.model || '').trim();
+  const year = String(params.year || '').trim();
+  if (!make || !model || !/^\d{4}$/.test(year)) return [];
+
+  try {
+    const url = `https://api.nhtsa.gov/recalls/recallsByVehicle?make=${encodeURIComponent(
+      make
+    )}&model=${encodeURIComponent(model)}&modelYear=${encodeURIComponent(year)}`;
+    const resp = await fetch(url, {signal: AbortSignal.timeout(7000)});
+    if (!resp.ok) return [];
+    const json = (await resp.json()) as {
+      results?: Array<{
+        NHTSACampaignNumber?: string;
+        Component?: string;
+        Summary?: string;
+        Consequence?: string;
+        Remedy?: string;
+        ReportReceivedDate?: string;
+        parkIt?: boolean;
+      }>;
+    };
+    return (json.results || []).slice(0, 8).map((r) => ({
+      campaignNumber: r.NHTSACampaignNumber || '',
+      component: r.Component || '',
+      summary: (r.Summary || '').slice(0, 320),
+      consequence: r.Consequence?.slice(0, 200),
+      remedy: r.Remedy?.slice(0, 240),
+      reportDate: r.ReportReceivedDate,
+      parkIt: Boolean(r.parkIt),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Server-side VIN structural decode (NHTSA vPIC) + Live Recalls + Licensed Parts Catalog adapter.
+ */
+export async function lookupPartsAndVin(params: {
+  vin?: string;
+  query?: string;
+  make?: string;
+  model?: string;
+  year?: number | string;
+}) {
   const cleanVin = (params.vin || '').trim().toUpperCase().replace(/[^A-HJ-NPR-Z0-9]/g, '');
   const catalogKey = envStr('PARTS_CATALOG_API_KEY');
   const catalogUrl = envStr('PARTS_CATALOG_API_URL');
@@ -490,23 +711,32 @@ export async function lookupPartsAndVin(params: {vin?: string; query?: string}) 
   if (cleanVin.length === 17) {
     try {
       const resp = await fetch(
-        `https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValuesExtended/${encodeURIComponent(cleanVin)}?format=json`
+        `https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValuesExtended/${encodeURIComponent(cleanVin)}?format=json`,
+        {signal: AbortSignal.timeout(8000)}
       );
       if (resp.ok) {
         const json = (await resp.json()) as {Results?: Array<Record<string, string>>};
         const row = json.Results?.[0];
-        if (row && (row.Make || row.Model)) {
+        if (row && (row.Make || row.Model || row.Manufacturer)) {
           vinDecode = {
             vin: cleanVin,
             make: row.Make || '',
             model: row.Model || '',
             year: row.ModelYear || '',
-            bodyClass: row.BodyClass || '',
+            trim: row.Trim || row.Series || '',
+            bodyClass: row.BodyClass || row.VehicleType || '',
+            driveType: row.DriveType || '',
+            transmission: row.TransmissionStyle || '',
+            engineModel: row.EngineModel || '',
             engineCylinders: row.EngineCylinders || '',
             displacementL: row.DisplacementL || '',
+            engineHp: row.EngineHP || '',
             fuelType: row.FuelTypePrimary || '',
+            manufacturer: row.Manufacturer || '',
             plantCountry: row.PlantCountry || '',
-            source: 'NHTSA vPIC Structural VIN Decode (Not an OEM parts fitment guarantee)',
+            plantCity: row.PlantCity || '',
+            errorCode: row.ErrorCode || '',
+            source: 'NHTSA vPIC Structural VIN Decode (Live US DOT API — Not an OEM parts fitment guarantee)',
           };
         }
       }
@@ -515,6 +745,15 @@ export async function lookupPartsAndVin(params: {vin?: string; query?: string}) 
     }
   }
 
+  const recallMake = vinDecode?.make || params.make || '';
+  const recallModel = vinDecode?.model || params.model || '';
+  const recallYear = vinDecode?.year || params.year || '';
+  const recalls = await fetchNhtsaRecalls({
+    make: recallMake,
+    model: recallModel,
+    year: recallYear,
+  });
+
   if (catalogKey && catalogUrl) {
     try {
       const url = new URL(catalogUrl);
@@ -522,20 +761,27 @@ export async function lookupPartsAndVin(params: {vin?: string; query?: string}) 
       if (params.query) url.searchParams.set('q', params.query.trim().slice(0, 120));
       const resp = await fetch(url.toString(), {
         headers: {Authorization: `Bearer ${catalogKey}`},
+        signal: AbortSignal.timeout(10000),
       });
       if (resp.ok) {
         const catalogData = await resp.json();
         return {
           catalogStatus: 'connected' as const,
           vinDecode,
-          catalogResults: catalogData,
-          note: 'Live licensed parts catalog response.',
+          recalls,
+          catalogResults: Array.isArray(catalogData)
+            ? catalogData
+            : Array.isArray((catalogData as {items?: unknown[]})?.items)
+              ? (catalogData as {items: unknown[]}).items
+              : [catalogData],
+          note: 'Live licensed TecDoc/OEM parts catalog response.',
         };
       }
     } catch (err) {
       return {
         catalogStatus: 'error' as const,
         vinDecode,
+        recalls,
         catalogResults: [],
         note: `Parts catalog request failed: ${(err as Error).message}`,
       };
@@ -546,8 +792,9 @@ export async function lookupPartsAndVin(params: {vin?: string; query?: string}) 
     catalogStatus: 'not_configured' as const,
     requiredEnv: ['PARTS_CATALOG_API_KEY', 'PARTS_CATALOG_API_URL'],
     vinDecode,
+    recalls,
     catalogResults: [],
-    note: 'Licensed OEM/TecDoc parts catalog API is not configured. Exact OEM fitment cannot be confirmed without a licensed catalog.',
+    note: 'Licensed TecDoc/OEM parts catalog API is not configured. Exact OEM fitment and real-time supplier stock cannot be guaranteed without a licensed TecDoc/OEM catalog key.',
   };
 }
 

@@ -191,12 +191,19 @@ export interface DispatchRequest {
   isDemo: boolean;
 }
 
+export interface ChatMessageSource {
+  title?: string;
+  url: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   timestamp: string;
   attachments?: Array<{name: string; type: string}>;
+  sources?: ChatMessageSource[];
+  toolsUsed?: string[];
   error?: boolean;
 }
 

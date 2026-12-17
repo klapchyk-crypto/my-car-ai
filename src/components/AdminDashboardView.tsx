@@ -106,6 +106,7 @@ export const AdminDashboardView: React.FC = () => {
           let activeToken = authToken;
           let resolvedUser = user;
           let serverProfileFound: boolean | undefined;
+          let serverProfileError: string | undefined;
 
           if (sb) {
             const {data: sessionData} = await sb.auth.getSession();
@@ -123,6 +124,7 @@ export const AdminDashboardView: React.FC = () => {
           if (res.ok) {
             const data = await res.json();
             serverProfileFound = data?.profileFound;
+            serverProfileError = data?.profileError;
             if (data?.user && data.user.role === 'admin') {
               resolvedUser = data.user;
             } else if (!resolvedUser && data?.user) {
@@ -136,7 +138,7 @@ export const AdminDashboardView: React.FC = () => {
               setRefreshNote(
                 `Checked Supabase: role is "${resolvedUser.role}" (server profile found: ${
                   serverProfileFound === undefined ? 'unknown' : serverProfileFound ? 'yes' : 'no'
-                }).`
+                }${serverProfileError ? ` · ${serverProfileError}` : ''}).`
               );
             }
           } else {

@@ -51,7 +51,7 @@ export function getSupabaseUserClient(token: string): SupabaseClient | null {
 
 export async function verifySupabaseBearerToken(
   token: string | undefined
-): Promise<{user: PublicUser; role: UserRole; profileFound: boolean} | null> {
+): Promise<{user: PublicUser; role: UserRole; profileFound: boolean; profileError?: string} | null> {
   if (!token) return null;
   const sb = getSupabaseServerClient();
   if (!sb) return null;
@@ -70,8 +70,8 @@ export async function verifySupabaseBearerToken(
   let consentAcceptedAt = authUser.created_at;
 
   // Read authoritative role from public.profiles (never trust client-supplied role).
-  // First try server client; if RLS blocks it (e.g. non-service key), retry with the user's own verified JWT
-  // which satisfies profiles_select_own (auth.uid() = id).
+  // Try server client first, then user-JWT client (satisfies profiles_select_own_or_admin RLS),
+  // and fall back to minimal select('id, role') in case optional columns are missing.
   let profile: {
     full_name?: string | null;
     role?: string | null;
@@ -79,30 +79,40 @@ export async function verifySupabaseBearerToken(
     subscription_plan?: string | null;
     gdpr_consent_at?: string | null;
   } | null = null;
+  let lastError: string | undefined;
 
-  const primaryRes = await sb
-    .from('profiles')
-    .select('full_name, role, city, subscription_plan, gdpr_consent_at')
-    .eq('id', authUser.id)
-    .maybeSingle();
-
-  if (primaryRes.data) {
-    profile = primaryRes.data;
-  } else {
-    const userSb = getSupabaseUserClient(token);
-    if (userSb) {
-      const userRes = await userSb
+  const tryReadProfile = async (client: SupabaseClient) => {
+    const fullRes = await client
+      .from('profiles')
+      .select('full_name, role, city, subscription_plan, gdpr_consent_at')
+      .eq('id', authUser.id)
+      .maybeSingle();
+    if (fullRes.data) return fullRes.data;
+    if (fullRes.error) {
+      lastError = `${fullRes.error.code || 'ERR'}: ${fullRes.error.message}`;
+      const minRes = await client
         .from('profiles')
-        .select('full_name, role, city, subscription_plan, gdpr_consent_at')
+        .select('id, role')
         .eq('id', authUser.id)
         .maybeSingle();
-      if (userRes.data) {
-        profile = userRes.data;
+      if (minRes.data) return minRes.data;
+      if (minRes.error) {
+        lastError = `${minRes.error.code || 'ERR'}: ${minRes.error.message}`;
       }
+    }
+    return null;
+  };
+
+  profile = await tryReadProfile(sb);
+  if (!profile) {
+    const userSb = getSupabaseUserClient(token);
+    if (userSb) {
+      profile = await tryReadProfile(userSb);
     }
   }
 
   if (profile) {
+    lastError = undefined;
     if (profile.role === 'owner' || profile.role === 'partner' || profile.role === 'admin') {
       role = profile.role;
     }
@@ -121,6 +131,7 @@ export async function verifySupabaseBearerToken(
   return {
     role,
     profileFound: Boolean(profile),
+    profileError: lastError,
     user: {
       id: authUser.id,
       email: authUser.email || '',

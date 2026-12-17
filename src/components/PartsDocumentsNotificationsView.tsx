@@ -1,10 +1,10 @@
 import React, {useState} from 'react';
-import {AlertTriangle, Bell, Check, Download, FileText, Package, Plus, Search, Trash2, Upload} from 'lucide-react';
+import {AlertTriangle, Bell, Check, Download, ExternalLink, FileText, Package, Plus, Search, Trash2, Upload} from 'lucide-react';
 import {useApp} from '../context/AppContext';
 import type {VehicleDocument} from '../types';
 
 export const PartsFinderView: React.FC = () => {
-  const {t, vehicles, primaryVehicle, parts, integrations} = useApp();
+  const {t, language, authToken, vehicles, primaryVehicle, parts, integrations} = useApp();
   const [selectedVehId, setSelectedVehId] = useState(primaryVehicle?.id || '');
   const [query, setQuery] = useState('');
   const [vinInput, setVinInput] = useState(primaryVehicle?.vin || '');
@@ -13,6 +13,9 @@ export const PartsFinderView: React.FC = () => {
     catalogStatus: string;
     note: string;
     vinDecode: Record<string, string> | null;
+    recalls: Array<{campaignNumber: string; component: string; summary: string; remedy?: string}>;
+    catalogResults: unknown[];
+    webSearch: {summary: string; sources: Array<{title?: string; url: string}>} | null;
   } | null>(null);
 
   const catalogStatus = integrations.find((i) => i.id === 'parts_catalog')?.status || 'not_configured';
@@ -28,22 +31,43 @@ export const PartsFinderView: React.FC = () => {
   const handleVinCatalogLookup = async () => {
     setLookupLoading(true);
     try {
+      const vehicleSummary = selectedVeh
+        ? `${selectedVeh.year} ${selectedVeh.make} ${selectedVeh.model} ${selectedVeh.engineType} ${selectedVeh.engineVolume} (${selectedVeh.fuelType}, ${selectedVeh.transmission})`
+        : undefined;
       const res = await fetch('/api/parts/lookup', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({vin: vinInput, query}),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? {Authorization: `Bearer ${authToken}`} : {}),
+        },
+        body: JSON.stringify({
+          vin: vinInput,
+          query,
+          make: selectedVeh?.make,
+          model: selectedVeh?.model,
+          year: selectedVeh?.year,
+          vehicleSummary,
+          includeWebSearch: query.trim().length > 1,
+          language,
+        }),
       });
       const data = await res.json();
       setLookupResult({
         catalogStatus: data.catalogStatus || 'not_configured',
         note: data.note || 'Catalog check completed.',
         vinDecode: data.vinDecode || null,
+        recalls: Array.isArray(data.recalls) ? data.recalls : [],
+        catalogResults: Array.isArray(data.catalogResults) ? data.catalogResults : [],
+        webSearch: data.webSearch || null,
       });
     } catch {
       setLookupResult({
         catalogStatus: 'error',
         note: 'Server lookup unavailable.',
         vinDecode: null,
+        recalls: [],
+        catalogResults: [],
+        webSearch: null,
       });
     } finally {
       setLookupLoading(false);
@@ -54,7 +78,7 @@ export const PartsFinderView: React.FC = () => {
     <div className="space-y-6">
       <div className="border-b border-white/[0.07] pb-6 space-y-1">
         <p className="text-xs font-mono text-sky-400">
-          Parts Catalog Adapter: {catalogStatus === 'connected' ? 'Connected' : 'Not configured (DEMO Reference Only)'}
+          Parts Catalog Adapter: {catalogStatus === 'connected' ? 'Licensed TecDoc/OEM Connected' : 'TecDoc Not Configured (Live NHTSA VIN + Web Reference Active)'}
         </p>
         <h2 className="text-2xl sm:text-3xl font-display font-semibold text-white">{t.nav.parts}</h2>
       </div>
@@ -63,7 +87,7 @@ export const PartsFinderView: React.FC = () => {
       <div className="rounded-2xl bg-amber-950/35 border border-amber-500/30 p-4 flex items-start gap-3 text-xs text-amber-100">
         <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
         <p className="leading-relaxed">
-          Exact OEM fitment is <strong>never</strong> guaranteed without a connected licensed TecDoc/OEM catalog and verified 17-character VIN decode. Entries below are DEMO catalog references illustrating the supplier schema.
+          Exact OEM fitment is <strong>never</strong> guaranteed without a connected licensed TecDoc/OEM catalog and verified 17-character VIN decode. Use <strong>VIN / Live Lookup</strong> below for real NHTSA VIN decoding, safety recalls, and live web OEM/price references.
         </p>
       </div>
 
@@ -94,7 +118,10 @@ export const PartsFinderView: React.FC = () => {
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search part name, SKU, manufacturer..."
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void handleVinCatalogLookup();
+          }}
+          placeholder="Search part name, OEM #, manufacturer..."
           className="rounded-xl bg-[#060910] border border-white/10 px-3 py-2.5 text-white"
         />
 
@@ -102,26 +129,89 @@ export const PartsFinderView: React.FC = () => {
           type="button"
           onClick={() => void handleVinCatalogLookup()}
           disabled={lookupLoading}
-          className="liquid-btn-glass inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2.5 font-medium cursor-pointer disabled:opacity-50"
+          className="liquid-btn-primary inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2.5 font-semibold cursor-pointer disabled:opacity-50"
         >
-          <Search className="w-3.5 h-3.5 text-sky-300" />
-          <span>{lookupLoading ? t.common.loading : 'VIN / Catalog Lookup'}</span>
+          <Search className="w-3.5 h-3.5" />
+          <span>{lookupLoading ? t.common.loading : 'VIN / Live Lookup'}</span>
         </button>
       </div>
 
       {lookupResult && (
-        <div className="liquid-glass rounded-2xl p-4 space-y-2 text-xs">
-          <div className="font-mono text-sky-300">
-            Catalog Adapter: {lookupResult.catalogStatus}
+        <div className="liquid-glass rounded-2xl p-5 space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-mono text-sky-300">
+              Licensed TecDoc/OEM Adapter: {lookupResult.catalogStatus}
+            </div>
           </div>
           <p className="text-slate-300">{lookupResult.note}</p>
+
           {lookupResult.vinDecode && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/[0.08] font-mono text-slate-200">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-3 border-t border-white/[0.08] font-mono text-slate-200">
               <div>Make: {lookupResult.vinDecode.make || '—'}</div>
               <div>Model: {lookupResult.vinDecode.model || '—'}</div>
               <div>Year: {lookupResult.vinDecode.year || '—'}</div>
-              <div>Engine: {lookupResult.vinDecode.displacementL ? `${lookupResult.vinDecode.displacementL}L` : '—'}</div>
+              <div>Trim: {lookupResult.vinDecode.trim || '—'}</div>
+              <div>Engine: {lookupResult.vinDecode.displacementL ? `${lookupResult.vinDecode.displacementL}L` : lookupResult.vinDecode.engineModel || '—'}</div>
+              <div>HP: {lookupResult.vinDecode.engineHp || '—'}</div>
+              <div>Drive: {lookupResult.vinDecode.driveType || '—'}</div>
+              <div>Fuel: {lookupResult.vinDecode.fuelType || '—'}</div>
               <div className="col-span-2 sm:col-span-4 text-amber-300">{lookupResult.vinDecode.source}</div>
+            </div>
+          )}
+
+          {lookupResult.recalls.length > 0 && (
+            <div className="pt-3 border-t border-white/[0.08] space-y-2">
+              <div className="font-mono text-amber-300">
+                NHTSA Safety Recalls Live ({lookupResult.recalls.length})
+              </div>
+              <div className="space-y-2">
+                {lookupResult.recalls.slice(0, 4).map((r) => (
+                  <div key={r.campaignNumber} className="rounded-xl bg-[#070B12] border border-amber-500/25 p-3 space-y-1">
+                    <div className="font-mono text-white">
+                      {r.campaignNumber} · {r.component}
+                    </div>
+                    <p className="text-slate-300 leading-relaxed">{r.summary}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {lookupResult.catalogResults.length > 0 && (
+            <div className="pt-3 border-t border-white/[0.08] space-y-2">
+              <div className="font-mono text-emerald-300">
+                Licensed Parts Catalog Results ({lookupResult.catalogResults.length})
+              </div>
+              <pre className="rounded-xl bg-[#060910] border border-white/10 p-3 text-[11px] text-slate-200 overflow-x-auto max-h-48">
+                {JSON.stringify(lookupResult.catalogResults.slice(0, 6), null, 2)}
+              </pre>
+            </div>
+          )}
+
+          {lookupResult.webSearch && lookupResult.webSearch.summary && (
+            <div className="pt-3 border-t border-white/[0.08] space-y-2.5">
+              <div className="font-mono text-sky-300">
+                Live Web Reference Search (Google Search Grounding · Verify Fitment by VIN)
+              </div>
+              <div className="text-slate-200 leading-relaxed whitespace-pre-wrap">
+                {lookupResult.webSearch.summary}
+              </div>
+              {lookupResult.webSearch.sources.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  {lookupResult.webSearch.sources.slice(0, 6).map((src) => (
+                    <a
+                      key={src.url}
+                      href={src.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1.5 text-[11px] text-sky-300 hover:text-white truncate"
+                    >
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{src.title || src.url}</span>
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
