@@ -33,9 +33,25 @@ export function getSupabaseServerClient(): SupabaseClient | null {
   return adminClient;
 }
 
+export function getSupabaseUserClient(token: string): SupabaseClient | null {
+  const key = anonKey || serviceRoleKey;
+  if (!supabaseUrl.startsWith('https://') || !key || !token) return null;
+  return createClient(supabaseUrl, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    },
+  });
+}
+
 export async function verifySupabaseBearerToken(
   token: string | undefined
-): Promise<{user: PublicUser; role: UserRole} | null> {
+): Promise<{user: PublicUser; role: UserRole; profileFound: boolean} | null> {
   if (!token) return null;
   const sb = getSupabaseServerClient();
   if (!sb) return null;
@@ -53,12 +69,38 @@ export async function verifySupabaseBearerToken(
   let plan: 'free' | 'premium' | 'business' = 'free';
   let consentAcceptedAt = authUser.created_at;
 
-  // Read authoritative role from public.profiles (never trust client-supplied role)
-  const {data: profile} = await sb
+  // Read authoritative role from public.profiles (never trust client-supplied role).
+  // First try server client; if RLS blocks it (e.g. non-service key), retry with the user's own verified JWT
+  // which satisfies profiles_select_own (auth.uid() = id).
+  let profile: {
+    full_name?: string | null;
+    role?: string | null;
+    city?: string | null;
+    subscription_plan?: string | null;
+    gdpr_consent_at?: string | null;
+  } | null = null;
+
+  const primaryRes = await sb
     .from('profiles')
     .select('full_name, role, city, subscription_plan, gdpr_consent_at')
     .eq('id', authUser.id)
     .maybeSingle();
+
+  if (primaryRes.data) {
+    profile = primaryRes.data;
+  } else {
+    const userSb = getSupabaseUserClient(token);
+    if (userSb) {
+      const userRes = await userSb
+        .from('profiles')
+        .select('full_name, role, city, subscription_plan, gdpr_consent_at')
+        .eq('id', authUser.id)
+        .maybeSingle();
+      if (userRes.data) {
+        profile = userRes.data;
+      }
+    }
+  }
 
   if (profile) {
     if (profile.role === 'owner' || profile.role === 'partner' || profile.role === 'admin') {
@@ -78,6 +120,7 @@ export async function verifySupabaseBearerToken(
 
   return {
     role,
+    profileFound: Boolean(profile),
     user: {
       id: authUser.id,
       email: authUser.email || '',

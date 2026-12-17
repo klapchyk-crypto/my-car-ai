@@ -76,20 +76,27 @@ export async function fetchUserProfile(
     createdAt: sbUser.created_at,
   };
 
+  let serverUser: AuthUser | null = null;
+  let serverProfileFound = false;
+
   if (accessToken) {
     try {
       const res = await fetch('/api/auth/me', {
         headers: {Authorization: `Bearer ${accessToken}`},
       });
       if (res.ok) {
-        const json = (await res.json()) as {user?: AuthUser};
+        const json = (await res.json()) as {user?: AuthUser; profileFound?: boolean};
         if (json.user && json.user.id === sbUser.id) {
-          return {
+          serverProfileFound = Boolean(json.profileFound);
+          serverUser = {
             ...fallback,
             ...json.user,
             role: normalizeRole(json.user.role),
             plan: normalizePlan(json.user.plan),
           };
+          if (serverProfileFound && serverUser.role !== 'owner') {
+            return serverUser;
+          }
         }
       }
     } catch {
@@ -98,7 +105,7 @@ export async function fetchUserProfile(
   }
 
   const sb = getSupabaseClient();
-  if (!sb) return fallback;
+  if (!sb) return serverUser || fallback;
 
   try {
     const {data, error} = await sb
@@ -107,7 +114,7 @@ export async function fetchUserProfile(
       .eq('id', sbUser.id)
       .maybeSingle();
 
-    if (error || !data) return fallback;
+    if (error || !data) return serverUser || fallback;
 
     return {
       id: data.id,
@@ -121,7 +128,7 @@ export async function fetchUserProfile(
       createdAt: data.created_at || fallback.createdAt,
     };
   } catch {
-    return fallback;
+    return serverUser || fallback;
   }
 }
 

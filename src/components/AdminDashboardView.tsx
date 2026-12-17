@@ -1,6 +1,8 @@
 import React, {useEffect, useState} from 'react';
 import {Check, Lock, Shield, ShieldAlert, X} from 'lucide-react';
 import {useApp} from '../context/AppContext';
+import {getSupabaseClient} from '../lib/supabase';
+import {fetchUserProfile} from '../lib/supabaseData';
 import type {IntegrationStatusItem} from '../types';
 
 interface ServerAdminOverview {
@@ -36,6 +38,7 @@ export const AdminDashboardView: React.FC = () => {
   const [adminEmail, setAdminEmail] = useState('admin@mycar.ai');
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   const [overview, setOverview] = useState<ServerAdminOverview | null>(null);
@@ -97,16 +100,50 @@ export const AdminDashboardView: React.FC = () => {
           return;
         }
         setLoading(true);
+        setRefreshNote(null);
         try {
+          const sb = getSupabaseClient();
+          let activeToken = authToken;
+          let resolvedUser = user;
+          let serverProfileFound: boolean | undefined;
+
+          if (sb) {
+            const {data: sessionData} = await sb.auth.getSession();
+            if (sessionData.session?.access_token) {
+              activeToken = sessionData.session.access_token;
+            }
+            if (sessionData.session?.user) {
+              resolvedUser = await fetchUserProfile(sessionData.session.user, activeToken);
+            }
+          }
+
           const res = await fetch('/api/auth/me', {
-            headers: {Authorization: `Bearer ${authToken}`},
+            headers: {Authorization: `Bearer ${activeToken}`},
           });
           if (res.ok) {
             const data = await res.json();
-            if (data?.user) {
-              setAuthSession(data.user, authToken, false);
+            serverProfileFound = data?.profileFound;
+            if (data?.user && data.user.role === 'admin') {
+              resolvedUser = data.user;
+            } else if (!resolvedUser && data?.user) {
+              resolvedUser = data.user;
             }
           }
+
+          if (resolvedUser) {
+            setAuthSession(resolvedUser, activeToken, false);
+            if (resolvedUser.role !== 'admin') {
+              setRefreshNote(
+                `Checked Supabase: role is "${resolvedUser.role}" (server profile found: ${
+                  serverProfileFound === undefined ? 'unknown' : serverProfileFound ? 'yes' : 'no'
+                }).`
+              );
+            }
+          } else {
+            setRefreshNote('Could not verify Supabase session. Please sign in again.');
+          }
+        } catch (err) {
+          setRefreshNote((err as Error).message || 'Failed to refresh role.');
         } finally {
           setLoading(false);
         }
@@ -128,10 +165,13 @@ export const AdminDashboardView: React.FC = () => {
             <span className="font-mono text-sky-300">admin</span>.
           </p>
 
-          <div className="rounded-xl bg-[#060910] border border-white/10 p-3 text-xs font-mono text-slate-300">
-            {user && authToken
-              ? `Signed in: ${user.email} · Current role: ${user.role}`
-              : 'Current session: Guest / DEMO (not signed in via Supabase)'}
+          <div className="rounded-xl bg-[#060910] border border-white/10 p-3 text-xs font-mono text-slate-300 space-y-1.5">
+            <div>
+              {user && authToken
+                ? `Signed in: ${user.email} · Current role: ${user.role}`
+                : 'Current session: Guest / DEMO (not signed in via Supabase)'}
+            </div>
+            {refreshNote && <div className="text-amber-300">{refreshNote}</div>}
           </div>
 
           <div className="flex flex-col gap-2.5">

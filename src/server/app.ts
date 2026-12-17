@@ -36,6 +36,7 @@ import {getIntegrationsStatus} from './integrations.ts';
 import {createRateLimiter} from './rateLimit.ts';
 import {
   getSupabaseServerClient,
+  getSupabaseUserClient,
   hasSupabaseServiceRole,
   isSupabaseConfiguredOnServer,
   persistSupabaseAiLog,
@@ -48,6 +49,7 @@ interface AuthedRequest extends Request {
   authRole?: UserRole;
   authToken?: string;
   authSource?: 'supabase' | 'preview';
+  profileFound?: boolean;
 }
 
 function extractBearer(req: Request): string | undefined {
@@ -67,6 +69,7 @@ async function resolveAuth(req: AuthedRequest): Promise<void> {
       req.authRole = sbVerified.role;
       req.authToken = token;
       req.authSource = 'supabase';
+      req.profileFound = sbVerified.profileFound;
     }
     return;
   }
@@ -237,7 +240,11 @@ export function createApiApp(): Express {
       res.status(401).json({error: 'Not authenticated'});
       return;
     }
-    res.json({user: req.authUser, source: req.authSource});
+    res.json({
+      user: req.authUser,
+      source: req.authSource,
+      profileFound: req.profileFound ?? true,
+    });
   });
 
   app.post('/api/auth/verify-email', authRateLimiter, blockLocalAuthWhenSupabaseActive, (req, res) => {
@@ -301,9 +308,11 @@ export function createApiApp(): Express {
     }
   });
 
-  app.get('/api/admin/overview', adminRateLimiter, requireAdmin, async (_req: AuthedRequest, res) => {
-    if (hasSupabaseServiceRole) {
-      const sb = getSupabaseServerClient();
+  app.get('/api/admin/overview', adminRateLimiter, requireAdmin, async (req: AuthedRequest, res) => {
+    if (isSupabaseConfiguredOnServer) {
+      const sb =
+        (req.authToken ? getSupabaseUserClient(req.authToken) : null) ||
+        (hasSupabaseServiceRole ? getSupabaseServerClient() : null);
       if (sb) {
         const [profilesRes, vehiclesCount, centersCount, requestsCount, quotesCount, aiLogsRes, auditRes] =
           await Promise.all([
@@ -386,8 +395,10 @@ export function createApiApp(): Express {
         return;
       }
 
-      if (hasSupabaseServiceRole) {
-        const sb = getSupabaseServerClient();
+      if (isSupabaseConfiguredOnServer) {
+        const sb =
+          (req.authToken ? getSupabaseUserClient(req.authToken) : null) ||
+          (hasSupabaseServiceRole ? getSupabaseServerClient() : null);
         if (sb) {
           const {data: appRow, error: fetchErr} = await sb
             .from('partner_applications')
