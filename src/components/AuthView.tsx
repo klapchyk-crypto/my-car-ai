@@ -38,7 +38,7 @@ export const AuthView: React.FC = () => {
         if (sb && isSupabaseConfigured) {
           const {data, error: sbErr} = await sb.auth.signInWithPassword({email, password});
           if (sbErr || !data.user || !data.session) throw new Error(sbErr?.message || 'Sign in failed');
-          const profile = await fetchUserProfile(data.user);
+          const profile = await fetchUserProfile(data.user, data.session.access_token);
           setAuthSession(profile, data.session.access_token, false);
           setView(profile.role === 'admin' ? 'admin' : profile.role === 'partner' ? 'partner' : 'dashboard');
           return;
@@ -67,7 +67,7 @@ export const AuthView: React.FC = () => {
           });
           if (sbErr) throw new Error(sbErr.message);
           if (data.session && data.user) {
-            const profile = await fetchUserProfile(data.user);
+            const profile = await fetchUserProfile(data.user, data.session.access_token);
             setAuthSession(profile, data.session.access_token, false);
             setView(profile.role === 'partner' ? 'partner' : 'dashboard');
             return;

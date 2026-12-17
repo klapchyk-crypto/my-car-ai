@@ -54,9 +54,13 @@ function normalizePlan(plan?: string | null): 'free' | 'premium' | 'business' {
 }
 
 /**
- * Loads the authoritative user profile from public.profiles (enforcing server-side RBAC).
+ * Loads the authoritative user profile from public.profiles (enforcing server-side RBAC),
+ * with server-verified /api/auth/me fallback to prevent client session timing races.
  */
-export async function fetchUserProfile(sbUser: SupabaseAuthUser): Promise<AuthUser> {
+export async function fetchUserProfile(
+  sbUser: SupabaseAuthUser,
+  accessToken?: string
+): Promise<AuthUser> {
   const fallback: AuthUser = {
     id: sbUser.id,
     email: sbUser.email || '',
@@ -71,6 +75,27 @@ export async function fetchUserProfile(sbUser: SupabaseAuthUser): Promise<AuthUs
     consentAcceptedAt: sbUser.created_at,
     createdAt: sbUser.created_at,
   };
+
+  if (accessToken) {
+    try {
+      const res = await fetch('/api/auth/me', {
+        headers: {Authorization: `Bearer ${accessToken}`},
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {user?: AuthUser};
+        if (json.user && json.user.id === sbUser.id) {
+          return {
+            ...fallback,
+            ...json.user,
+            role: normalizeRole(json.user.role),
+            plan: normalizePlan(json.user.plan),
+          };
+        }
+      }
+    } catch {
+      // Fall through to direct Supabase query
+    }
+  }
 
   const sb = getSupabaseClient();
   if (!sb) return fallback;

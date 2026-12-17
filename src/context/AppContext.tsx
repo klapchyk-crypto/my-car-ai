@@ -265,7 +265,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     ) => {
       if (!active) return;
       if (session?.user) {
-        const profile = await fetchUserProfile(session.user);
+        const profile = await fetchUserProfile(session.user, session.access_token);
         if (!active) return;
         setUser(profile);
         setAuthToken(session.access_token);

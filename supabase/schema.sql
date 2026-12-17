@@ -415,14 +415,29 @@ as $$
 $$;
 
 -- 4.3 Defense-in-depth trigger preventing users from escalating their own role or plan
+--     Allows ONLY:
+--       (a) Backend server using SUPABASE_SERVICE_ROLE_KEY (auth.role() = 'service_role')
+--       (b) Authenticated platform admin (public.is_admin())
+--       (c) Direct SQL Editor / DB owner sessions (session_user in postgres/supabase_admin with no user JWT)
+--     Strictly blocks any browser/PostgREST authenticated or anon user from changing role or subscription_plan.
 create or replace function public.prevent_profile_privilege_escalation()
 returns trigger
 language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  jwt_role text := coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), '');
+  active_role text := coalesce(nullif(current_setting('role', true), ''), '');
 begin
-  if auth.role() = 'service_role' or public.is_admin() then
+  if auth.role() = 'service_role'
+     or active_role = 'service_role'
+     or public.is_admin()
+     or (
+       session_user in ('postgres', 'supabase_admin')
+       and jwt_role = ''
+       and auth.uid() is null
+     ) then
     return new;
   end if;
 
@@ -442,6 +457,60 @@ drop trigger if exists trg_prevent_profile_escalation on public.profiles;
 create trigger trg_prevent_profile_escalation
   before update on public.profiles
   for each row execute function public.prevent_profile_privilege_escalation();
+
+-- 4.3b Secure server/SQL-Editor-only helper to assign roles & plans cleanly
+create or replace function public.assign_profile_role(
+  target_email text,
+  new_role text,
+  new_plan text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  updated_row public.profiles;
+begin
+  if new_role not in ('owner', 'partner', 'admin') then
+    raise exception 'Invalid role: %. Allowed values: owner, partner, admin.', new_role;
+  end if;
+
+  if new_plan is not null and new_plan not in ('free', 'premium', 'business') then
+    raise exception 'Invalid subscription plan: %.', new_plan;
+  end if;
+
+  -- Backfill profile row first if the auth.users account existed before trigger creation
+  insert into public.profiles (id, email, full_name, role, subscription_plan, gdpr_consent_at)
+  select
+    u.id,
+    coalesce(u.email, ''),
+    coalesce(nullif(trim(u.raw_user_meta_data->>'full_name'), ''), split_part(coalesce(u.email, 'user'), '@', 1)),
+    'owner',
+    'free',
+    now()
+  from auth.users u
+  where lower(u.email) = lower(trim(target_email))
+  on conflict (id) do nothing;
+
+  update public.profiles
+  set
+    role = new_role,
+    subscription_plan = coalesce(new_plan, subscription_plan),
+    updated_at = now()
+  where lower(email) = lower(trim(target_email))
+  returning * into updated_row;
+
+  if updated_row.id is null then
+    raise exception 'No user found with email % in auth.users / public.profiles. Register this email in the app first.', target_email;
+  end if;
+
+  return updated_row;
+end;
+$$;
+
+revoke all on function public.assign_profile_role(text, text, text) from public, anon, authenticated;
+grant execute on function public.assign_profile_role(text, text, text) to service_role;
 
 -- 4.4 updated_at triggers on all mutable tables
 do $$

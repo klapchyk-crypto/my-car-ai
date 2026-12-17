@@ -91,6 +91,27 @@ export const AdminDashboardView: React.FC = () => {
 
   if (!isAdmin) {
     if (claimMode === 'supabase_rbac') {
+      const handleRefreshRole = async () => {
+        if (!authToken) {
+          setView('auth');
+          return;
+        }
+        setLoading(true);
+        try {
+          const res = await fetch('/api/auth/me', {
+            headers: {Authorization: `Bearer ${authToken}`},
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.user) {
+              setAuthSession(data.user, authToken, false);
+            }
+          }
+        } finally {
+          setLoading(false);
+        }
+      };
+
       return (
         <div className="max-w-md mx-auto my-8 liquid-glass rounded-3xl p-6 sm:p-8 space-y-5">
           <div className="flex items-center gap-3">
@@ -107,13 +128,31 @@ export const AdminDashboardView: React.FC = () => {
             <span className="font-mono text-sky-300">admin</span>.
           </p>
 
-          <button
-            type="button"
-            onClick={() => setView('auth')}
-            className="w-full liquid-btn-primary py-3 rounded-xl text-xs font-semibold cursor-pointer"
-          >
-            Sign In with Supabase Admin Account
-          </button>
+          <div className="rounded-xl bg-[#060910] border border-white/10 p-3 text-xs font-mono text-slate-300">
+            {user && authToken
+              ? `Signed in: ${user.email} · Current role: ${user.role}`
+              : 'Current session: Guest / DEMO (not signed in via Supabase)'}
+          </div>
+
+          <div className="flex flex-col gap-2.5">
+            {user && authToken && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void handleRefreshRole()}
+                className="w-full liquid-btn-glass py-2.5 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                {loading ? t.common.loading : 'Refresh Role from Supabase'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setView('auth')}
+              className="w-full liquid-btn-primary py-3 rounded-xl text-xs font-semibold cursor-pointer"
+            >
+              Sign In with Supabase Admin Account
+            </button>
+          </div>
         </div>
       );
     }
